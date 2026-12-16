@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+tools/config.json
+webhook-secret.txt
+webhook.json
+worker-base-url.txt
+.env
+.venv/
+wrangler.toml

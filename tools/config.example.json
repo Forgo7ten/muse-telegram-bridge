@@ -1,0 +1,8 @@
+{
+  "d1_id": "<D1_DATABASE_UUID>",
+  "account_id": "<CLOUDFLARE_ACCOUNT_ID>",
+  "worker_name": "muse-telegram-worker",
+  "worker_base_url": "https://muse-telegram-worker.<WORKERS_SUBDOMAIN>.workers.dev",
+  "bot_id": 0,
+  "bot_username": "<BOT_USERNAME without @>"
+}

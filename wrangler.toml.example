@@ -1,0 +1,23 @@
+# Deploy manually with Wrangler (https://developers.cloudflare.com/workers/wrangler/).
+# See docs/self-managed.md for dashboard and scripted setup.
+# Copy to wrangler.toml, fill in your values, then:
+#   npx wrangler d1 create muse-telegram-queue
+#   npx wrangler d1 execute muse-telegram-queue --remote --file worker/schema.sql
+#   npx wrangler secret put WEBHOOK_SECRET
+#   Seed this D1's allowlist with a verified numeric owner before deploying.
+#   npx wrangler deploy
+name = "muse-telegram-worker"
+main = "worker/worker.js"
+compatibility_date = "2025-06-01"
+workers_dev = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "muse-telegram-queue"
+database_id = "<YOUR_D1_DATABASE_ID>"
+
+[vars]
+BOT_USERNAME = "<BOT_USERNAME_WITHOUT_AT>"
+BOT_ID = "<BOT_NUMERIC_ID>"
+STRICT_COMMANDS = "1"
+PARTNER_CHAT_IDS = "" # comma-separated negative group IDs; empty disables bot dispatch
