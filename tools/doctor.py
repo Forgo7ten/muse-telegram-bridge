@@ -41,11 +41,19 @@ def load_cfg():
 
 
 def check_config(cfg):
-    required = ["d1_id", "worker_base_url", "bot_id", "bot_username"]
+    required = ["d1_id", "worker_base_url", "bot_id", "bot_username", "owner_ids"]
     missing = [k for k in required if not cfg.get(k)]
     if missing:
         return ("config", False, "tools/config.json missing fields: " + ", ".join(missing)
                 + " (run tools/deploy.py, or fill from tools/config.example.json)")
+    owners = cfg.get("owner_ids")
+    if (not isinstance(owners, list) or not owners
+            or any(not isinstance(o, int) or isinstance(o, bool) or o <= 0
+                   for o in owners)):
+        return ("config", False,
+                "owner_ids must be a non-empty list of positive numeric Telegram "
+                "user ids (the Worker drops private chats without it; get yours "
+                "from @userinfobot or `tg.py get-updates`)")
     if (not isinstance(cfg.get("bot_id"), int)
             or isinstance(cfg.get("bot_id"), bool) or cfg["bot_id"] <= 0):
         return ("config", False, "bot_id must be the bot's positive numeric id")
@@ -74,19 +82,6 @@ def check_queue(cfg):
         return ("queue_stats", True, json.dumps(got.get("results", [])))
     except SystemExit as exc:
         return ("queue_stats", False, str(exc)[:300])
-
-
-def check_allowlist(cfg):
-    account_id = cfg.get("account_id") or cf_api.env_account_id()
-    try:
-        got = cf_api.d1_query(account_id, cfg["d1_id"],
-                              "SELECT role, COUNT(*) AS n FROM allowlist GROUP BY role")
-        counts = {row["role"]: row["n"] for row in got.get("results", [])}
-        if not counts.get("owner"):
-            return ("allowlist", False, "no D1 owner; provision a verified numeric owner before enabling your bridge")
-        return ("allowlist", True, json.dumps(counts))
-    except SystemExit as exc:
-        return ("allowlist", False, str(exc)[:300])
 
 
 def write_test(account_id):
@@ -127,7 +122,6 @@ def run_checks(write=False):
         checks.extend(check_worker_http(cfg["worker_base_url"]))
     if cfg.get("d1_id"):
         checks.append(check_queue(cfg))
-        checks.append(check_allowlist(cfg))
     if write and account_id:
         checks.append(write_test(account_id))
     return checks

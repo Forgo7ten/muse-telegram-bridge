@@ -12,8 +12,7 @@ Commands:
   tg.py set-webhook --url https://<worker>/tg-webhook --secret-file <path>
   tg.py delete-webhook
   tg.py get-webhook-info
-  tg.py send-message --chat-id <id> --text "..." [--reply-to <msg_id>] [--thread-id <id>]
-  tg.py dispatch --chat-id <group-id> --target <bot_username> --text "<complete task>"
+  tg.py send-message --chat-id <id> --text "..." [--reply-to <msg_id>] [--parse-mode MarkdownV2]
   tg.py edit-message --chat-id <id> --message-id <n> --text "..." [--parse-mode ...]
   tg.py chat-action --chat-id <id> [--action typing]
   tg.py react --chat-id <id> --message-id <n> --emoji "👍"
@@ -24,7 +23,7 @@ Commands:
   tg.py set-commands [--commands-json '<json list>']
   tg.py set-profile [--description "..."] [--short-description "..."]
   tg.py set-bot-to-bot [--off]   (Bot-to-Bot Communication Mode via setMySettings)
-  tg.py get-chat --chat-id <id|@username>   (id or supergroup/channel username)
+  tg.py get-chat --chat-id <id|@username>   (resolve a username to its numeric id)
 
 send-message splits text over Telegram's 4096-char limit into chunks.
 edit-message edits the first chunk into the target message and sends any
@@ -66,7 +65,6 @@ except ImportError:
 CREDENTIAL = os.environ.get("TELEGRAM_BOT_CREDENTIAL", "custom.telegram-bot")
 HOSTS = ["api.telegram.org"]
 MAX_LEN = 4096
-WEBHOOK_UPDATES = ("message", "edited_message", "callback_query")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -173,8 +171,8 @@ DEFAULT_COMMANDS = [
     {"command": "help", "description": "查看帮助 / Help"},
     {"command": "status", "description": "查看桥状态 / Bridge status"},
     {"command": "whoami", "description": "查看我的 id 与角色 / My id and role"},
-    {"command": "allow", "description": "（主人）加白名单：数字 ID 或回复其消息"},
-    {"command": "deny", "description": "（主人）移出白名单：数字 ID 或回复其消息"},
+    {"command": "allow", "description": "（主人）加白名单：id / @用户名 / 回复其消息，用户或 bot 均可"},
+    {"command": "deny", "description": "（主人）移出白名单：id / @用户名 / 回复其消息"},
     {"command": "list", "description": "（主人）查看白名单 / Owner: list whitelist"},
 ]
 
@@ -231,16 +229,14 @@ def _is_parse_error(result):
     return "parse" in str(result.get("description", "")).lower()
 
 
-def send_message(chat_id, text, reply_to=None, parse_mode=None, thread_id=None):
+def send_message(chat_id, text, reply_to=None, parse_mode=None):
     chat_id = coerce_chat_id(chat_id)
     ids = []
-    for chunk in split_text(text):
+    for i, chunk in enumerate(split_text(text)):
         params = {"chat_id": chat_id, "text": chunk}
-        if thread_id is not None:
-            params["message_thread_id"] = thread_id
         if parse_mode:
             params["parse_mode"] = parse_mode
-        if reply_to:
+        if reply_to and i == 0:
             params["reply_parameters"] = {"message_id": reply_to}
         result = call("sendMessage", params)
         if not result.get("ok") and parse_mode and _is_parse_error(result):
@@ -253,32 +249,7 @@ def send_message(chat_id, text, reply_to=None, parse_mode=None, thread_id=None):
     return {"ok": True, "sent_message_ids": ids}
 
 
-def dispatch(chat_id, target, text, reply_to=None, thread_id=None):
-    """Send exactly one addressed task, or refuse without partial delivery."""
-    chat_id = coerce_chat_id(chat_id)
-    target = target.strip().removeprefix("@")
-    text = text.strip()
-    if type(chat_id) is not int or not -(2**52) < chat_id < 0:
-        return {"ok": False, "error": "dispatch requires a negative Telegram group id"}
-    if not re.fullmatch(r"[A-Za-z0-9_]{1,32}", target) or not text:
-        return {"ok": False, "error": "dispatch requires a valid bot username and nonempty task"}
-    payload = f"/task@{target} {text}"
-    # Conservatively bound the whole command in UTF-16 units. Do not split
-    # a single task into a command followed by an unread ordinary message.
-    if len(payload.encode("utf-16-le")) // 2 > MAX_LEN:
-        return {"ok": False, "error": "task too long for one Telegram message; shorten it"}
-    params = {"chat_id": chat_id, "text": payload}
-    if reply_to is not None:
-        params["reply_parameters"] = {"message_id": reply_to}
-    if thread_id is not None:
-        params["message_thread_id"] = thread_id
-    result = call("sendMessage", params)
-    if not result.get("ok"):
-        return {"ok": False, "error": result}
-    return {"ok": True, "message_id": result["result"]["message_id"], "target": target}
-
-
-def edit_message(chat_id, message_id, text, parse_mode=None, thread_id=None):
+def edit_message(chat_id, message_id, text, parse_mode=None):
     chat_id = coerce_chat_id(chat_id)
     chunks = split_text(text)
     params = {"chat_id": chat_id, "message_id": message_id, "text": chunks[0]}
@@ -293,7 +264,7 @@ def edit_message(chat_id, message_id, text, parse_mode=None, thread_id=None):
         return {"ok": False, "error": result}
     extra_ids = []
     for chunk in chunks[1:]:
-        follow = send_message(chat_id, chunk, parse_mode=parse_mode, thread_id=thread_id)
+        follow = send_message(chat_id, chunk, parse_mode=parse_mode)
         if not follow.get("ok"):
             return {"ok": False, "edited": True, "sent_message_ids": extra_ids, "error": follow}
         extra_ids.extend(follow["sent_message_ids"])
@@ -306,7 +277,7 @@ def summarize_updates(updates):
     Returns one row per update with the numeric from.id (the only trusted
     identity), chat type/id, and a short text preview. Used before the
     webhook is set: the owner sends the bot /start, then confirms in
-    Muse chat which numeric id is theirs before seeding the D1 allowlist.
+    Muse chat which numeric id is theirs before it goes into OWNER_IDS.
     A username in the preview proves nothing on its own.
     """
     rows = []
@@ -348,21 +319,12 @@ def main():
     p.add_argument("--text", required=True)
     p.add_argument("--reply-to", type=int)
     p.add_argument("--parse-mode")
-    p.add_argument("--thread-id", type=int, help="Telegram forum topic ID")
-
-    p = sub.add_parser("dispatch")
-    p.add_argument("--chat-id", required=True)
-    p.add_argument("--target", required=True, help="target bot's username")
-    p.add_argument("--text", required=True, help="complete task, in one message")
-    p.add_argument("--reply-to", type=int)
-    p.add_argument("--thread-id", type=int)
 
     p = sub.add_parser("edit-message")
     p.add_argument("--chat-id", required=True)
     p.add_argument("--message-id", type=int, required=True)
     p.add_argument("--text", required=True)
     p.add_argument("--parse-mode")
-    p.add_argument("--thread-id", type=int)
 
     p = sub.add_parser("chat-action")
     p.add_argument("--chat-id", required=True)
@@ -428,7 +390,7 @@ def main():
         result = call("setWebhook", {
             "url": args.url,
             "secret_token": secret,
-            "allowed_updates": list(WEBHOOK_UPDATES),
+            "allowed_updates": ["message", "edited_message", "callback_query", "my_chat_member"],
             "drop_pending_updates": False,
         })
     elif args.cmd == "delete-webhook":
@@ -436,11 +398,9 @@ def main():
     elif args.cmd == "get-webhook-info":
         result = call("getWebhookInfo")
     elif args.cmd == "send-message":
-        result = send_message(args.chat_id, args.text, args.reply_to, args.parse_mode, args.thread_id)
-    elif args.cmd == "dispatch":
-        result = dispatch(args.chat_id, args.target, args.text, args.reply_to, args.thread_id)
+        result = send_message(args.chat_id, args.text, args.reply_to, args.parse_mode)
     elif args.cmd == "edit-message":
-        result = edit_message(args.chat_id, args.message_id, args.text, args.parse_mode, args.thread_id)
+        result = edit_message(args.chat_id, args.message_id, args.text, args.parse_mode)
     elif args.cmd == "chat-action":
         result = call("sendChatAction", {"chat_id": coerce_chat_id(args.chat_id), "action": args.action})
     elif args.cmd == "react":
@@ -481,7 +441,8 @@ def main():
         if result.get("ok"):
             c = result["result"]
             result = {"ok": True, "id": c.get("id"), "type": c.get("type"),
-                      "username": c.get("username")}
+                      "username": c.get("username"),
+                      "is_bot": str(c.get("username") or "").lower().endswith("bot")}
     elif args.cmd == "set-bot-to-bot":
         result = call("setMySettings", {"can_communicate_with_bots": not args.off})
         if result.get("ok"):

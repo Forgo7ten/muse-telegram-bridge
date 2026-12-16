@@ -1,12 +1,12 @@
-# Set up multiple Telegram bridges
+# Multiple bridges: one Cloudflare account, several bots / Muses
 
-Provision a Worker, a D1 queue and a Muse consumer for each Telegram bot:
+Short answer: **a Cloudflare account is a container, not a 1:1 lock.** One account can host many bridges. The unit that maps 1:1:1 is:
 
 ```
 1 Telegram bot  =  1 webhook  =  1 Worker + 1 D1 queue  =  1 Muse
 ```
 
-Configure one webhook and one Muse consumer for each bot. Assign a distinct D1 queue to each bridge to keep message and role data scoped correctly.
+Telegram allows exactly one webhook per bot, and each queue should have exactly one consuming Muse (claim tokens would prevent corruption, but two Muses sharing a queue would steal each other's messages and mix private data).
 
 ## Topologies
 
@@ -32,11 +32,9 @@ Then, per extra bridge:
 
 Each person gets their own bot + Worker + D1 as above, and their own Muse consumes only its own queue. This works, but understand the trust boundary: **Cloudflare API tokens are account-scoped** — a token with D1: Edit can read every D1 database in the account, including other people's message queues. Sharing an account therefore means sharing administration. For family or a small trusted team that is usually fine; for unrelated users, give each person their own Cloudflare account (free) and their own token.
 
-### One bot, several people
+### One bot, several Muses — not supported
 
-Assign the owner and member roles in the bridge's D1 allowlist. Group members use the guest tier. Set up a separate bot, queue and webhook for each distinct Muse.
-
-For group collaboration, follow the [direct dispatch setup](multi-bot-orchestration.md).
+A bot has one webhook and one identity; replies come from the bot account. Pointing two Muses at one queue makes them compete for messages. If several people want to talk to *your* Muse in a group, that already works: they are guests (Q&A tier) of your bridge. If each person wants *their own* Muse, each needs their own bot.
 
 ## Quota math (free tier, per Cloudflare account)
 
@@ -46,4 +44,4 @@ For group collaboration, follow the [direct dispatch setup](multi-bot-orchestrat
 
 ## What stays per-bridge
 
-Configure a webhook secret, D1 queue and allowlist, bot credential, hook state and Muse-side config for each bridge.
+Webhook secret, D1 queue contents, owner list, bot token, hook state, and Muse-side config are all per-bridge. Nothing is shared between bridges except the Cloudflare account (and its quota and admin trust).

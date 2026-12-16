@@ -1,6 +1,6 @@
 # 自己配置 Cloudflare（不走 Muse 连接器）
 
-为每个 Telegram bot 配置 Worker 和 D1 队列，并用 Muse Cloudflare 连接器或保险库凭据授权 Muse 读写队列。下面提供手动和脚本两种方法。**任何情况下都不要把 token 发到聊天里。**
+可以。Cloudflare 一侧全部可以由你自己配置，有两条自助路径。无论走哪条，Muse 运行时都要能读写 D1 队列，所以最后都要给 Muse 一种访问 D1 的凭据：要么连接 Muse 的 Cloudflare 连接器（OAuth，一键），要么把你自建的 API token 存进 Muse 保险库。**任何情况下都不要把 token 发到聊天里。**
 
 ## 路径一：全手动（Cloudflare 后台点选）
 
@@ -10,20 +10,14 @@
 4. **建 Worker**：Workers & Pages → Create → Worker，命名 `muse-telegram-worker`，Deploy 后点 Edit code，把 `worker/worker.js` 全部内容粘贴进去，再 Deploy。
 5. **加绑定**：Worker → Settings → Bindings → Add → D1 database，变量名 `DB`，选刚建的库。
 6. **加变量与 secret**：Worker → Settings → Variables and Secrets：
+   - `OWNER_IDS`（普通变量）：你的 Telegram 数字 user id，多个用逗号分隔；
    - `BOT_USERNAME`（普通变量）：bot 用户名，不带 @；
    - `BOT_ID`（普通变量）：bot 的数字 id（BotFather 回复里有，或 token 冒号前的数字）；
-   - `WEBHOOK_SECRET`（secret）：自己生成一串随机值（如 `openssl rand -hex 32`），同时把同一个值存到仓库根目录的 `webhook-secret.txt`（设置 Telegram webhook 时使用）；
-   - `STRICT_COMMANDS`（普通变量）：保持 `1`，群斜杠命令需带本 bot 的用户名；
-   - `PARTNER_CHAT_IDS`（普通变量，可选）：接收 bot 派活的负数群 ID，逗号分隔。
-   - **白名单单独写入 D1**：确定你的数字 Telegram 用户 ID 后，在 D1 Console 执行下面的初始化语句（示例数字须替换）。用 `queue.py allowlist` 核对和维护角色。
-
-     ```sql
-     INSERT OR IGNORE INTO allowlist (user_id, role, note, added_at)
-     VALUES (123456789, 'owner', 'initial owner', unixepoch());
-     ```
+   - `WEBHOOK_SECRET`（secret）：自己生成一串随机值（如 `openssl rand -hex 32`），同时把同一个值存到仓库根目录的 `webhook-secret.txt`（第 8 步设 webhook 时要用）；
+   - `BOT_TOKEN`（secret，可选）：bot token，设了 Worker 才能自己发即时确认。
 7. **启用 workers.dev 路由**：Worker → Settings → Domains & Routes，确认 workers.dev 已启用。浏览器打开 `https://muse-telegram-worker.<你的子域名>.workers.dev/health`，应返回 `{"ok":true}`。
-8. **写 Muse 侧配置**：在 `tools/config.json` 填好 `d1_id`、`account_id`（后台任意页面 URL 里的那串，或 Workers 页右侧显示）、`worker_base_url`、`bot_id`、`bot_username`（参考 `tools/config.example.json`）。
-9. **给 Muse D1 访问权**（二选一，见下文），然后按 [README 的共同步骤](../README.zh-CN.md#共同步骤hookwebhook验证)注册 hook 和设置 webhook。
+8. **写 Muse 侧配置**：在 `tools/config.json` 填好 `d1_id`、`account_id`（后台任意页面 URL 里的那串，或 Workers 页右侧显示）、`worker_base_url`、`bot_id`、`bot_username`、`owner_ids`（参考 `tools/config.example.json`）。
+9. **给 Muse D1 访问权**（二选一，见下文），然后按 README 第 5–6 步装 hook、设 webhook。
 
 ## 路径二：自备 API token + 脚本部署
 
@@ -39,7 +33,7 @@
 
    `deploy.py` 会先做权限预检再动手，行为与连接器模式完全一致：建 D1、建表、上传 Worker、启用路由、写 config、验证 `/health` 与 `/peek`。在自己机器上还可加 `--set-webhook`（需环境里有 `BOT_TOKEN`）顺便把 Telegram 指向 Worker。
 3. **让 Muse 运行时也能用这个 token**：把 token 通过 Muse 的安全录入卡存为 `custom.cloudflare` 凭据（类型 api_key，放置方式 `header:Authorization:Bearer {}`，主机 `api.cloudflare.com`），然后在 Muse 侧设置环境变量 `CF_VIA_VAULT=1`。之后 `queue.py` 发出的请求只带 `{}` 占位符，Muse 代理会在发送时换入保险库里的 token，agent 本身看不到 token 值。
-4. 按 [README 的共同步骤](../README.zh-CN.md#共同步骤hookwebhook验证)注册 hook 和设置 webhook。
+4. 按 README 第 5–6 步装 hook、设 webhook。
 
 ## 给 Muse D1 访问权的两种方式对比
 

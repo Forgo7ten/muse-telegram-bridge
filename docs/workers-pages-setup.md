@@ -5,7 +5,7 @@
 Cloudflare 后台的 “Workers & Pages” 是同一个入口下的两种产品：
 
 - **Workers**：跑代码的无服务器函数。本项目用的是它——接收 Telegram webhook、读写 D1 队列。
-在 **Workers** 下创建项目和配置 D1 绑定。
+- **Pages**：托管静态网站/前端。本项目不需要 Pages，不要把仓库导入成 Pages 项目（导错了也跑不起来）。
 
 ## 创建 workers.dev 子域名（每个账号一次）
 
@@ -23,7 +23,7 @@ Worker 需要一个公开地址才能收 webhook，免费方案是 `workers.dev`
 2. Edit code，把 `worker/worker.js` 全部粘贴进去，Deploy。
 3. Storage & Databases → D1 → Create database，命名 `muse-telegram-queue`；在它的 Console 里执行 `worker/schema.sql` 全部内容。
 4. Worker → Settings → Bindings：加 D1 绑定，变量名 `DB`，选刚建的库。
-5. Worker → Settings → Variables and Secrets：加 `BOT_USERNAME`、`BOT_ID`、`STRICT_COMMANDS=1`，跨 bot 接收还需要 `PARTNER_CHAT_IDS`；设置 `WEBHOOK_SECRET` 并在本地保留同一份 secret。按[手动配置](self-managed.md#路径一全手动cloudflare-后台点选)把主人的数字 Telegram ID 写入 D1 白名单。
+5. Worker → Settings → Variables and Secrets：加 `OWNER_IDS`、`BOT_USERNAME`、`BOT_ID`（普通变量）与 `WEBHOOK_SECRET`（secret，自己生成一串随机值，并把同一值存到本地 `webhook-secret.txt`）；可选 `BOT_TOKEN` secret（即时确认用）。
 6. Settings → Domains & Routes：确认 workers.dev 已启用；浏览器打开 `https://<worker>.<子域名>.workers.dev/health` 应返回 `{"ok":true}`。
 7. 把 `tools/config.json` 填好（参考 `tools/config.example.json`），再按 README 的共同步骤装 hook、设 webhook。
 
@@ -35,7 +35,7 @@ Worker 需要一个公开地址才能收 webhook，免费方案是 `workers.dev`
 
 - 一个已存在的 D1 数据库及其 ID（写进 wrangler 配置的绑定）；
 - D1 表结构已应用（schema）；
-- 运行时 secret（`WEBHOOK_SECRET`）——构建变量与运行时 secret 是分开的，secret 要单独设置；
+- 运行时 secret（`WEBHOOK_SECRET`、可选 `BOT_TOKEN`）——构建变量与运行时 secret 是分开的，secret 要单独设置；
 - Telegram webhook 指向 Worker；
 - Muse 侧的 hook 注册与队列凭据。
 
@@ -49,9 +49,8 @@ Worker 需要一个公开地址才能收 webhook，免费方案是 `workers.dev`
 2. 仓库 Settings → Secrets and variables → Actions，添加：
 - `CF_API_TOKEN`：按 `docs/cloudflare-key-setup.md` 创建的限定权限 token；
 - `CF_ACCOUNT_ID`：你的账号 id；
-- `WEBHOOK_SECRET`：每个桥固定保存的随机 webhook secret；更新已有桥须使用当前的值；
 - `BOT_TOKEN`（可选）：bot token，设了 workflow 会顺便设置 webhook。
-3. Actions 页手动运行 **Deploy bridge** workflow，填 bot 用户名、bot id、你的 user id。workflow 会运行 `deploy.py`（内含预检），并把非密钥的桥配置写到运行摘要。填入 Worker 名及专用 D1 名；配置跨 bot 接收时还可指定群 ID，并为初次部署设置伙伴 bot ID。
+3. Actions 页手动运行 **Deploy bridge** workflow，填 bot 用户名、bot id、你的 user id。workflow 会跑 doctor 预检、`deploy.py` 全量部署，并把生成的 `config.json` 内容打印在日志/摘要里。
 4. 把摘要里的 `d1_id`、`worker_base_url` 等填进 Muse 侧的 `tools/config.json`（或让 Muse 按摘要生成），再启用 hook。
 
 这样 fork 路径与本地脚本路径做的是同一件事，只是执行地点换成了 GitHub 的 runner。

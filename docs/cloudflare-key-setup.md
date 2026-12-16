@@ -22,7 +22,7 @@
 - **方式一（推荐，Muse 部署）**：点 Muse 发给你的安全录入链接，把 token 输进去。它直接进入 Muse 保险库（`custom.cloudflare`），Muse 本身看不到 token 值，请求时由代理换入。
 - **方式二（你自己机器上跑脚本）**：`cp .env.example .env`，把 token 填进 `.env` 的 `CF_API_TOKEN`，账号 id 填 `CF_ACCOUNT_ID`（后台任意页面 URL 里那串）。`.env` 已被 gitignore，不要提交到任何仓库。
 
-## 第三步：部署并验证
+## 第三步：脚本自动配置（你不用再动手）
 
 拿到 token 后，Muse（或你自己）运行：
 
@@ -31,9 +31,9 @@ python3 tools/doctor.py     # 先验 token 与权限，缺什么直接报修复�
 python3 tools/deploy.py --bot-username <用户名> --bot-id <id> --owner-ids <你的user_id>
 ```
 
-`deploy.py` 会自动完成：权限预检 → 创建/复用 D1 数据库并建表 → 初始化空 D1 白名单 → 准备 webhook 密钥 → 上传 Worker 并绑定 D1、密钥与 bot 路由设置→ 启用 workers.dev 路由 → 写 `tools/config.json` → 验证 `/health` 与 `/peek`。幂等可重跑。
+`deploy.py` 会自动完成：权限预检 → 创建/复用 D1 数据库并建表 → 生成 webhook 密钥 → 上传 Worker 并绑定（DB、密钥、主人名单、bot 身份）→ 启用 workers.dev 路由 → 写 `tools/config.json` → 验证 `/health` 与 `/peek`。幂等可重跑。
 
-在 BotFather 创建 bot，并把 bot token 存入 Muse 保险库。部署后按 [README 的共同步骤](../README.zh-CN.md#共同步骤hookwebhook验证)注册 hook、设置 webhook 并验证。
+脚本**不会**替你做的事（需要你本人）：在 BotFather 创建 bot、把 bot token 输进安全卡片。hook 已预注册（禁用状态），部署写好配置后 Muse 启用它，再设 webhook，就连通了。
 
 ## 常见问题
 

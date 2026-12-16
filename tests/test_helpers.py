@@ -1,17 +1,11 @@
 """Local tests for the Muse-side helper scripts (no network)."""
-import contextlib
 import importlib.util
-import io
 import json
 import os
-import shutil
-import subprocess
 import sqlite3
 import sys
 import time
 import unittest
-from pathlib import Path
-from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -24,6 +18,7 @@ def load(name, rel):
 
 
 tg = load("tg", "tools/tg.py")
+bus = load("bus", "tools/bus.py")
 queue = load("queue", "tools/queue.py")
 deploy = load("deploy", "tools/deploy.py")
 
@@ -47,18 +42,6 @@ class TgTest(unittest.TestCase):
     def test_coerce_chat_id(self):
         self.assertEqual(tg.coerce_chat_id("-100123"), -100123)
         self.assertEqual(tg.coerce_chat_id("@channel"), "@channel")
-
-    def test_dispatch_sends_one_complete_task_in_topic(self):
-        with mock.patch.object(tg, "call", return_value={"ok": True, "result": {"message_id": 7}}) as call:
-            self.assertEqual(tg.dispatch("-10010", "@TargetBot", "文档\n输出两点", thread_id=4),
-                             {"ok": True, "message_id": 7, "target": "TargetBot"})
-            call.assert_called_once_with("sendMessage", {"chat_id": -10010, "message_thread_id": 4,
-                "text": "/task@TargetBot 文档\n输出两点"})
-        with mock.patch.object(tg, "call") as call:
-            self.assertFalse(tg.dispatch(-10010, "TargetBot", "🧪" * 4096)["ok"])
-            self.assertFalse(tg.dispatch(10010, "TargetBot", "hello")["ok"])
-            self.assertFalse(tg.dispatch(-10010, "Wrong Target", "hello")["ok"])
-            call.assert_not_called()
 
     def test_validate_commands_defaults(self):
         self.assertEqual(
@@ -111,182 +94,59 @@ class QueueTest(unittest.TestCase):
         self.assertIsNone(queue.changes_of({}))
 
 
-class LocalQueueTest(unittest.TestCase):
-    """Use the actual schema and tool SQL against SQLite, not copied queries."""
+class ClaimSqlTest(unittest.TestCase):
+    """The claim SQL from tools/queue.py, exercised against SQLite (D1 is SQLite)."""
 
     def setUp(self):
         self.db = sqlite3.connect(":memory:")
-        self.addCleanup(self.db.close)
-        self.db.row_factory = sqlite3.Row
-        self.schema = Path(ROOT, "worker", "schema.sql").read_text(encoding="utf-8")
-        self.db.executescript(self.schema)
-        self.cfg = {"d1_id": "local-d1", "bot_username": "TargetBot"}
-        self.db.executemany("INSERT INTO allowlist (user_id,role,added_at) VALUES (?,?,0)",
-                            [(11, "owner"), (22, "member"), (33, "bot")])
-        patch = mock.patch.object(queue, "d1_query", side_effect=self.query)
-        patch.start()
-        self.addCleanup(patch.stop)
+        with open(os.path.join(ROOT, "worker", "schema.sql"), encoding="utf-8") as fh:
+            self.db.executescript(fh.read())
+        now = int(time.time())
+        for i in range(1, 6):
+            self.db.execute(
+                "INSERT INTO updates (update_id, chat_id, payload, received_at) VALUES (?,?,?,?)",
+                (i, 100, "{}", now))
+        self.db.execute(
+            "INSERT INTO updates (update_id, chat_id, payload, status, received_at, claimed_at, claim_token, attempts)"
+            " VALUES (6,100,'{}','processing',?,?,'old',1)", (now, now - 1000))
+        self.db.execute(
+            "INSERT INTO updates (update_id, chat_id, payload, status, received_at, claimed_at, claim_token, attempts)"
+            " VALUES (7,100,'{}','processing',?,?,'fresh',1)", (now, now))
+        self.db.commit()
 
-    def query(self, cfg, sql, params=None):
-        cur = self.db.execute(sql, params or [])
-        return {"results": [dict(row) for row in cur.fetchall()],
-                "meta": {"changes": cur.rowcount}}
+    def claim(self, token, limit):
+        self.db.execute(
+            "UPDATE updates SET status='processing', claimed_at=unixepoch(), claim_token=?, attempts=attempts+1"
+            " WHERE update_id IN (SELECT update_id FROM updates"
+            "  WHERE status='pending' OR (status='processing' AND claimed_at < unixepoch() - 600)"
+            "  ORDER BY update_id LIMIT ?)", (token, limit))
+        self.db.commit()
+        return [r[0] for r in self.db.execute(
+            "SELECT update_id FROM updates WHERE claim_token=? ORDER BY update_id", (token,))]
 
-    def add(self, number, chat=-10, user=22, *, partner=False):
-        kind = "partner_task" if partner else "human"
-        role = "bot" if partner else "member"
-        text = "/task@TargetBot Read these public notes.\nReturn two bullets." if partner else "Hello"
-        payload = {"update_id": number, "message": {"message_id": 100 + number, "text": text,
-            "chat": {"id": chat, "type": "supergroup"}, "from": {"id": user, "is_bot": partner}}}
-        self.db.execute("INSERT INTO updates (update_id,chat_id,user_id,kind,sender_role,payload,received_at)"
-                        "VALUES (?,?,?,?,?,?,unixepoch())", (number, chat, user, kind, role, json.dumps(payload)))
+    def test_batches_disjoint_and_stale_reclaimed(self):
+        self.assertEqual(self.claim("tokA", 3), [1, 2, 3])
+        self.assertEqual(self.claim("tokB", 10), [4, 5, 6])  # stale 6 reclaimed, fresh 7 untouched
 
-    def command(self, *args):
-        buf = io.StringIO()
-        with mock.patch.object(queue, "load_cfg", return_value=self.cfg), \
-             mock.patch.object(sys, "argv", ["queue.py", *args]), \
-             contextlib.redirect_stdout(buf):
-            code = queue.main()
-        return code, json.loads(buf.getvalue())
+    def test_done_requires_token(self):
+        self.claim("tokA", 3)
+        cur = self.db.execute(
+            "UPDATE updates SET status='done', done_at=unixepoch()"
+            " WHERE update_id=? AND claim_token=? AND status='processing'", (1, "wrong"))
+        self.assertEqual(cur.rowcount, 0)
+        cur = self.db.execute(
+            "UPDATE updates SET status='done', done_at=unixepoch()"
+            " WHERE update_id=? AND claim_token=? AND status='processing'", (1, "tokA"))
+        self.assertEqual(cur.rowcount, 1)
 
-    def test_distinct_chats_claim_in_parallel_and_each_chat_is_serial(self):
-        for number, chat in ((1, -10), (2, -10), (3, -11), (4, -12)):
-            self.add(number, chat=chat)
-        a = queue.claim(self.cfg, 2)
-        self.assertEqual([r["update_id"] for r in a["rows"]], [1, 3])
-        b = queue.claim(self.cfg, 5)
-        self.assertEqual([r["update_id"] for r in b["rows"]], [4])
-        self.assertEqual(queue.claim(self.cfg, 5)["rows"], [])
-        self.assertEqual(self.command("done", "--update-id", "1", "--claim-token", "wrong")[0], 1)
-        self.assertEqual(self.command("done", "--update-id", "1", "--claim-token", a["claim_token"])[0], 0)
-        self.assertEqual([r["update_id"] for r in queue.claim(self.cfg, 5)["rows"]], [2])
-
-    def test_stale_lease_recovers_oldest_and_fences_previous_token(self):
-        self.add(1)
-        self.add(2)
-        old = queue.claim(self.cfg, 5)
-        self.db.execute("UPDATE updates SET claimed_at=unixepoch()-601 WHERE update_id=1")
-        recovered = queue.claim(self.cfg, 5)
-        self.assertEqual([r["update_id"] for r in recovered["rows"]], [1])
-        self.assertEqual(recovered["rows"][0]["attempts"], 2)
-        self.assertNotEqual(old["claim_token"], recovered["claim_token"])
-        self.assertEqual(self.command("done", "--update-id", "1",
-                                      "--claim-token", old["claim_token"])[0], 1)
-
-    def test_lease_exhaustion_does_not_block_next_message(self):
-        self.add(1)
-        self.add(2)
-        for attempt in range(1, queue.MAX_ATTEMPTS + 1):
-            rows = queue.claim(self.cfg, 1)["rows"]
-            self.assertEqual((rows[0]["update_id"], rows[0]["attempts"]), (1, attempt))
-            self.db.execute("UPDATE updates SET claimed_at=unixepoch()-601 WHERE update_id=1")
-        self.assertEqual([r["update_id"] for r in queue.claim(self.cfg, 1)["rows"]], [2])
-        self.assertEqual(self.db.execute("SELECT status FROM updates WHERE update_id=1").fetchone()[0],
-                         "failed")
-
-    def test_revoked_and_promoted_roles_are_rechecked(self):
-        self.add(1)
-        self.add(2, chat=-11, user=33, partner=True)
-        self.db.execute("UPDATE allowlist SET role='owner' WHERE user_id=22")
-        self.db.execute("DELETE FROM allowlist WHERE user_id=33")
-        got = queue.claim(self.cfg, 5)["rows"]
-        self.assertEqual(got[0]["input"]["role"], "member", "cannot promote an earlier request")
-        self.assertEqual(got[1]["input"]["kind"], "ignored")
-        self.assertNotIn("payload", got[1])
-
-    def test_new_partner_task_enters_session_without_bus_id(self):
-        self.add(1, user=33, partner=True)
-        a, = queue.claim(self.cfg, 5)["rows"]
-        self.assertEqual(a["input"]["kind"], "partner_task")
-        self.assertEqual(a["input"]["role"], "bot")
-        self.assertEqual(a["input"]["message_id"], 101)
-        self.assertEqual(a["input"]["text"], "Read these public notes.\nReturn two bullets.")
-        self.assertNotIn("payload", a["input"])
-
-    def test_last_owner_cannot_be_removed_or_demoted(self):
-        self.assertEqual(self.command("allowlist", "remove", "--user-id", "11")[0], 1)
-        self.assertEqual(self.command("allowlist", "add", "--user-id", "11", "--role", "member")[0], 1)
-        self.assertEqual(self.command("allowlist", "add", "--user-id", "44", "--role", "owner")[0], 0)
-        self.assertEqual(self.command("allowlist", "remove", "--user-id", "11")[0], 0)
-
-    def test_redeploy_keeps_mutable_roles_and_does_not_restore_removed_seed(self):
-        self.db.execute("DELETE FROM allowlist")
-        with mock.patch.object(deploy.cf_api, "d1_query",
-                               side_effect=lambda acc, d1, sql, params=None: self.query({}, sql, params)):
-            deploy.seed_allowlist("local", "local-d1", [11], [22], [33])
-            self.assertEqual([r[0] for r in self.db.execute("SELECT user_id FROM allowlist ORDER BY user_id")],
-                             [11, 22, 33])
-            self.db.execute("DELETE FROM allowlist WHERE user_id=33")
-            deploy.seed_allowlist("local", "local-d1", [11], [22], [33])
-            self.assertIsNone(self.db.execute("SELECT * FROM allowlist WHERE user_id=33").fetchone())
-            with self.assertRaises(SystemExit):
-                deploy.seed_allowlist("local", "local-d1", [11], [11], [])
-
-    @unittest.skipUnless(shutil.which("node"), "Node is needed for the offline cross-layer check")
-    def test_dispatch_round_trip_into_own_sqlite_queue(self):
-        # A's actual helper builds the sendMessage payload. B's actual
-        # Worker admits it, and the resulting SQL/binds are then run by
-        # B's actual SQLite schema and claimed with the Python tool.
-        with mock.patch.object(tg, "call", return_value={"ok": True, "result": {"message_id": 50}}) as call:
-            self.assertTrue(tg.dispatch(-10, "TargetBot", "Summarize the public notes.")["ok"])
-            wire = call.call_args.args[1]
-        source = """
-import {readFileSync} from 'node:fs';
-const api = JSON.parse(process.argv[1]);
-const src = readFileSync('worker/worker.js');
-const {default: worker} = await import('data:text/javascript;base64,'+src.toString('base64'));
-const update = {update_id: 80, message: {message_id: 50, text: api.text,
-  from: {id: 33, is_bot: true}, chat: {id: api.chat_id, type: 'supergroup'}}};
-const request = new Request('https://offline.invalid/tg-webhook', {method: 'POST',
-  headers: {'x-telegram-bot-api-secret-token': 'offline-fixture'}, body: JSON.stringify(update)});
-let insert;
-const response = await worker.fetch(request, {
-  WEBHOOK_SECRET: 'offline-fixture', BOT_USERNAME: 'TargetBot', BOT_ID: '7', PARTNER_CHAT_IDS: '-10',
-  DB: {prepare(sql) { return {bind(...params) { return {
-    first: async () => ({role: 'bot'}),
-    run: async () => { insert = {sql, params}; return {meta: {changes: 1}}; },
-  }; }}; }},
-});
-console.log(JSON.stringify({result: await response.json(), insert}));
-"""
-        output = subprocess.run(["node", "--input-type=module", "-e", source, json.dumps(wire)],
-                                cwd=ROOT, capture_output=True, check=True, text=True).stdout
-        delivered = json.loads(output)
-        self.assertEqual(delivered["result"], {"ok": True, "inserted": 1})
-        self.db.execute(delivered["insert"]["sql"], delivered["insert"]["params"])
-        a = sqlite3.connect(":memory:")
-        self.addCleanup(a.close)
-        a.executescript(self.schema)
-        self.assertEqual(a.execute("SELECT COUNT(*) FROM updates").fetchone()[0], 0)
-        claimed, = queue.claim(self.cfg, 5)["rows"]
-        self.assertEqual(claimed["input"], {"kind": "partner_task", "role": "bot",
-                         "text": "Summarize the public notes.", "message_id": 50,
-                         "message_thread_id": None})
-
-    def test_fresh_schema_accepts_only_valid_kind_and_role_combinations(self):
-        fresh = sqlite3.connect(":memory:")
-        self.addCleanup(fresh.close)
-        fresh.executescript(self.schema)
-        fresh.executescript(self.schema)
-        statement = ("INSERT INTO updates (update_id,user_id,kind,sender_role,payload,received_at)"
-                     " VALUES (?,?,?,?,?,unixepoch())")
-        with self.assertRaises(sqlite3.IntegrityError):
-            fresh.execute(statement, (1, 33, "partner_task", "owner", "{}"))
-        fresh.execute(statement, (1, 33, "partner_task", "bot", "{}"))
-        self.assertEqual(fresh.execute("SELECT status FROM updates").fetchone()[0], "pending")
-
-    def test_peek_sql_skips_busy_chat_and_counts_backlog_when_lease_is_released(self):
-        self.add(1)
-        self.add(2)
-        self.add(3, chat=-11)
-        worker_code = Path(ROOT, "worker", "worker.js").read_text(encoding="utf-8")
-        sql = worker_code.split("const PEEK_SQL = \x60")[1].split("\x60", 1)[0]
-        a = queue.claim(self.cfg, 1)
-        got = dict(self.db.execute(sql, [int(time.time()) - 600]).fetchone())
-        self.assertEqual((got["pending"], got["ready"], got["stale_processing"]), (2, 1, 0))
-        self.command("done", "--update-id", "1", "--claim-token", a["claim_token"])
-        got = dict(self.db.execute(sql, [int(time.time()) - 600]).fetchone())
-        self.assertEqual((got["pending"], got["ready"]), (2, 2))
+    def test_fail_to_failed_after_max_attempts(self):
+        self.claim("tokA", 3)
+        self.db.execute("UPDATE updates SET attempts=3 WHERE update_id=2")
+        self.db.execute(
+            "UPDATE updates SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'pending' END,"
+            " claim_token=NULL WHERE update_id=? AND claim_token=? AND status='processing'", (2, "tokA"))
+        self.assertEqual(
+            self.db.execute("SELECT status FROM updates WHERE update_id=2").fetchone()[0], "failed")
 
 
 class DeployTest(unittest.TestCase):
@@ -315,18 +175,19 @@ class DeployTest(unittest.TestCase):
                 deploy.parse_owner_ids(raw)
 
     def test_metadata_bindings(self):
-        meta = deploy.build_metadata("d1-uuid", "s3cret", "walker_bot", 999, partner_chat_ids=[-1001, -1002])
+        meta = deploy.build_metadata("d1-uuid", "s3cret", [111, 222], "walker_bot", 999)
         names = {b["name"]: b for b in meta["bindings"]}
         self.assertEqual(names["DB"]["type"], "d1")
         self.assertEqual(names["DB"]["id"], "d1-uuid")
         self.assertEqual(names["WEBHOOK_SECRET"]["type"], "secret_text")
-        self.assertNotIn("OWNER_IDS", names)
-        self.assertEqual(names["PARTNER_CHAT_IDS"]["text"], "-1001,-1002")
-        self.assertEqual(names["STRICT_COMMANDS"]["text"], "1")
+        self.assertEqual(names["OWNER_IDS"]["text"], "111,222")
         self.assertEqual(names["BOT_USERNAME"]["text"], "walker_bot")
         self.assertEqual(meta["keep_bindings"], ["secret_text", "secret_key"])
         self.assertTrue(meta["compatibility_date"])
 
+
+if __name__ == "__main__":
+    unittest.main()
 
 
 cf_api = load("cf_api", "tools/cf_api.py")
@@ -428,8 +289,7 @@ class SelfManagedTest(unittest.TestCase):
     def test_set_webhook_payload(self):
         payload = deploy.build_set_webhook_payload("https://w.example/tg-webhook", "s3cret")
         self.assertEqual(payload["secret_token"], "s3cret")
-        self.assertEqual(payload["allowed_updates"], ["message", "edited_message", "callback_query"])
-        self.assertEqual(payload["allowed_updates"], list(tg.WEBHOOK_UPDATES))
+        self.assertEqual(payload["allowed_updates"], ["message", "edited_message"])
 
     def test_telegram_set_webhook_request(self):
         captured = {}
@@ -461,14 +321,13 @@ class SelfManagedTest(unittest.TestCase):
             "bot_username": "b", "owner_ids": [1]})
         self.assertTrue(ok)
 
-    def test_doctor_checks_d1_for_effective_owner(self):
-        for rows, expected in (([{"role": "member", "n": 1}], False),
-                               ([{"role": "owner", "n": 1}], True)):
-            with mock.patch.object(doctor.cf_api, "d1_query", return_value={"results": rows}):
-                result = doctor.check_allowlist({"d1_id": "test", "account_id": "x"})
-                self.assertEqual(result[1], expected)
-        _, ok, _ = doctor.check_config({
-            "d1_id": "x", "worker_base_url": "https://w", "bot_id": 0, "bot_username": "b"})
+    def test_doctor_config_rejects_placeholder_owners(self):
+        base = {"d1_id": "x", "worker_base_url": "https://w", "bot_id": 1,
+                "bot_username": "b"}
+        for owners in ([0], [], ["111"], [True]):
+            name, ok, _ = doctor.check_config({**base, "owner_ids": owners})
+            self.assertFalse(ok, owners)
+        name, ok, _ = doctor.check_config({**base, "bot_id": 0, "owner_ids": [1]})
         self.assertFalse(ok)
 
     def test_summarize_updates(self):
@@ -514,5 +373,84 @@ class MultiBridgeTest(unittest.TestCase):
                 os.environ["TELEGRAM_BOT_CREDENTIAL"] = old
 
 
-if __name__ == "__main__":
-    unittest.main()
+class BusTest(unittest.TestCase):
+    """bus.py claim/complete flow against SQLite via a d1_query shim."""
+
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(
+            "CREATE TABLE bot_tasks (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " from_bot INTEGER, to_bot INTEGER, chat_id INTEGER, reply_to INTEGER,"
+            " task TEXT, status TEXT DEFAULT 'pending', result TEXT,"
+            " created_at INTEGER, claimed_at INTEGER, claim_token TEXT,"
+            " attempts INTEGER DEFAULT 0, done_at INTEGER, reported_at INTEGER);"
+            "CREATE TABLE bot_claims (chat_id INTEGER, message_id INTEGER,"
+            " bot_id INTEGER, claimed_at INTEGER, PRIMARY KEY (chat_id, message_id));"
+        )
+        def shim(cfg, sql, params=None):
+            cur = self.db.execute(sql, params or [])
+            self.db.commit()
+            rows = [dict(r) for r in cur.fetchall()] if cur.description else []
+            return {"success": True, "results": rows,
+                    "meta": {"changes": cur.rowcount, "last_row_id": cur.lastrowid}}
+        self._orig = bus.d1_query
+        bus.d1_query = shim
+        self.cfg = {"bus_d1_id": "testdb-1234"}
+
+    def tearDown(self):
+        bus.d1_query = self._orig
+
+    def test_dispatch_claim_complete_report(self):
+        bus.d1_query(self.cfg,
+                     "INSERT INTO bot_tasks (from_bot, to_bot, chat_id, reply_to, task, status, created_at)"
+                     " VALUES (?, ?, ?, ?, ?, 'pending', unixepoch())",
+                     [111, 222, -1001, 7, "做报表"])
+        got = bus.claim(self.cfg, 222, 5)
+        self.assertEqual(len(got["tasks"]), 1)
+        task = got["tasks"][0]
+        self.assertEqual(task["from_bot"], 111)
+        # another claim by a different bot gets nothing
+        self.assertEqual(bus.claim(self.cfg, 333, 5)["tasks"], [])
+        # complete with wrong token fails, right token succeeds
+        bad = bus.d1_query(self.cfg,
+                           "UPDATE bot_tasks SET status='done', result=?, done_at=unixepoch()"
+                           " WHERE id=? AND claim_token=? AND status='processing'",
+                           ["x", task["id"], "wrong"])
+        self.assertEqual(bus.changes_of(bad), 0)
+        ok = bus.d1_query(self.cfg,
+                          "UPDATE bot_tasks SET status='done', result=?, done_at=unixepoch()"
+                          " WHERE id=? AND claim_token=? AND status='processing'",
+                          ["报表已生成", task["id"], got["claim_token"]])
+        self.assertEqual(bus.changes_of(ok), 1)
+        stats = bus.d1_query(self.cfg,
+                             "SELECT SUM(CASE WHEN from_bot=? AND status='done' AND reported_at IS NULL"
+                             " THEN 1 ELSE 0 END) AS n FROM bot_tasks", [111])
+        self.assertEqual(stats["results"][0]["n"], 1)
+
+    def test_orchestration_claim_single_winner(self):
+        sql = ("INSERT OR IGNORE INTO bot_claims (chat_id, message_id, bot_id, claimed_at)"
+               " VALUES (?, ?, ?, unixepoch())")
+        first = bus.d1_query(self.cfg, sql, [-1001, 40, 111])
+        second = bus.d1_query(self.cfg, sql, [-1001, 40, 222])
+        self.assertEqual(bus.changes_of(first), 1)
+        self.assertEqual(bus.changes_of(second), 0)
+        holder = bus.d1_query(self.cfg,
+                              "SELECT bot_id FROM bot_claims WHERE chat_id=? AND message_id=?",
+                              [-1001, 40])
+        self.assertEqual(holder["results"][0]["bot_id"], 111)
+
+    def test_shared_bus_detection_and_claim(self):
+        self.assertTrue(bus.is_shared_bus({"bus_d1_id": "busdb-1234", "d1_id": "queuedb-99"}))
+        self.assertFalse(bus.is_shared_bus({"d1_id": "queuedb-99"}))
+        self.assertFalse(bus.is_shared_bus({"bus_d1_id": "queuedb-99", "d1_id": "queuedb-99"}))
+        shared_cfg = dict(self.cfg, _bus_shared=True)
+        won = bus.claim_orchestration(shared_cfg, -1001, 41, 111)
+        self.assertTrue(won["primary"] and won["shared"])
+        lost = bus.claim_orchestration(shared_cfg, -1001, 41, 222)
+        self.assertFalse(lost["primary"])
+        self.assertEqual(lost["holder_bot_id"], 111)
+        local = bus.claim_orchestration({"bus_d1_id": "testdb-1234"}, -1001, 42, 111)
+        self.assertTrue(local["primary"])
+        self.assertFalse(local["shared"])
+        self.assertIn("bus_not_shared", local["note"])

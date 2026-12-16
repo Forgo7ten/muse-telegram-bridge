@@ -1,6 +1,6 @@
 # muse-telegram-bridge
 
-[![CI](https://github.com/Forgo7ten/muse-telegram-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Forgo7ten/muse-telegram-bridge/actions/workflows/ci.yml)
+[![CI](https://github.com/Walker/muse-telegram-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Walker/muse-telegram-bridge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers%20%2B%20D1-orange.svg)](https://workers.cloudflare.com/)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
@@ -8,8 +8,6 @@
 通过 Cloudflare Worker + D1 消息队列，把 Telegram Bot 接到 [Muse](https://muse.ai)（Meta 的个人智能体）——**不需要你运行或维护任何服务器**。
 
 [English](README.md)
-
-**群内派活：** A 发 `/task@TargetBot <完整任务>` 指定 B。B 处理后回复群里的派活消息。[配置指南](docs/multi-bot-orchestration.md)
 
 ```
 Telegram ──webhook──▶ Cloudflare Worker ──▶ D1 队列
@@ -38,30 +36,32 @@ Telegram ──webhook──▶ Cloudflare Worker ──▶ D1 队列
 
 ## 项目介绍
 
-Telegram 把消息投递给 Cloudflare Worker。Worker 验证权限后写入 D1；Muse hook 在 agent 虚拟机之外轮询，发现可领取的消息就唤醒 agent。agent 领取消息，通过 Telegram Bot API 回复并标记完成。
+Muse 的智能体跑在频繁被替换的虚拟机里，放在里面的 Telegram 监听进程经常被杀——看门狗拉起慢，消息还会丢。但 Muse 的 hook 执行器在虚拟机之外运行，最快可以每 5 秒轮询一次。
+
+这个项目利用了这种拆分：Cloudflare Worker 接收 Telegram 的 webhook，把消息存进永不休眠的 D1 队列；Muse 的 hook 轮询队列并唤醒 agent，agent 领取消息、通过 Telegram Bot API 回复（输入中 → 工具进度编辑 → 流式呈现最终答案），再把消息标记完成。虚拟机被替换时完全无感——消息只是在队列里多等几秒。
 
 ## 功能
 
-- **零运维**——只有 Cloudflare Worker + D1；每 5 秒轮询一次，每个桥约使用 1.7 万次请求/天。
+- **零运维**——只有 Cloudflare Worker + D1；免费额度足够（hook 轮询约 1.7 万次/天，配额 10 万次/天）。
 - **自助友好**——用你自己划定权限的 Cloudflare API token 一条脚本部署（`tools/deploy.py`），用 `tools/doctor.py` 自检；也可以用 Muse 的 OAuth 连接器，或在后台全手动配置。
-- **同一条状态消息**：长任务由 agent 发一条状态消息，再编辑进度和结果。
+- **即时确认 + 流式体验**——一秒内回“收到，正在处理…”，随后显示输入中、编辑进工具进度，最后以渐进编辑呈现完整答案。
 - **群聊安全**——群里只回复 @bot、回复 bot 消息、发给本 bot 的命令；Bot 隐私模式保持开启。
-- **白名单 + 信任分级**：本地 D1 白名单是唯一权限来源，只认数字 ID。区分主人、成员与合作 bot；部署仅初始化空表，主人在 Telegram 或本地维护。
-- **持久队列**：Telegram 重复投递按更新 ID 去重。同一聊天用领取令牌及可续期的 10 分钟租约顺序处理；中断后可在租约到期时重试。
-- **密钥卫生**——将 token 保存到本机环境或 Muse 保险库，不要发到聊天或提交到 Git。
+- **白名单 + 信任分级**：只有白名单内的 user id（D1 `allowlist`，由 `OWNER_IDS`/`ALLOWED_IDS` 播种）能到达 agent，其他人在 Worker 层入队前直接丢弃。主人有完整 agent 权限；白名单成员可对话和只读求助，拿不到主人的私人信息，也不能代主人做变更类操作。主人在 Telegram 里用 `/allow`、`/deny`、`/list` 维护白名单，也可用 `queue.py allowlist`。身份只认数字 `user_id`。
+- **防重复队列**——领取令牌 + 10 分钟租约 + 心跳续租；两个 agent 回合不可能重复处理同一条消息，领取丢失会被检测出来而不是静默重复回复。
+- **密钥卫生**——token 只存在你本机环境变量或 Muse 保险库里，永不进聊天、配置文件或 git。
 
 ## 架构
 
 | 组件 | 职责 |
 |---|---|
-| `worker/worker.js` | 校验 webhook、按本地 D1 白名单与消息目标过滤、去重入队、提供 `/peek` 计数 |
+| `worker/worker.js` | Cloudflare Worker：校验 webhook secret、过滤更新（主人私聊、定向群消息）、写 D1、可选发送即时确认、提供只报计数的 `GET /peek` |
 | D1 `updates` 表 | 持久队列：`pending → processing → done/failed`，领取令牌、租约、重试 |
-| `hook/telegram-queue.sh` | Muse hook：每 5 秒查 `/peek`，有可领取消息时唤醒 agent（15 秒冷却，永远给出 silent/wake 决策） |
+| `hook/telegram-queue.sh` | Muse hook：每 5 秒查 `/peek`，有新消息唤醒 agent（15 秒冷却，永远给出 silent/wake 决策） |
 | `hook/hook-prompt.md` | agent 被唤醒时的常驻指令（领取 → 回复 → 完成、信任分级） |
 | `tools/deploy.py` | 幂等部署：D1 + 建表、上传 Worker、启用 workers.dev 路由、写配置、验证；可选 `--set-webhook` |
 | `tools/doctor.py` | 自检诊断：token 有效性、权限、配置、Worker 健康、队列状态（`--write-test` 验证写权限） |
 | `tools/queue.py` | agent 侧队列客户端（claim / touch / done / fail / stats / cleanup） |
-| `tools/tg.py` | Telegram Bot API 工具（发送、派活、编辑、输入中、下载媒体、webhook 和 bot 资料管理） |
+| `tools/tg.py` | Telegram Bot API 工具（发送、编辑、输入中、下载媒体、webhook 管理、bot 资料/命令菜单） |
 | `tools/cf_api.py` | Cloudflare API 访问层：Muse 连接器模式，或用你的 API token 直连 |
 
 细节见 [docs/architecture.md](docs/architecture.md)；消息全链路讲解见 [docs/how-it-works.md](docs/how-it-works.md)。
@@ -71,12 +71,10 @@ Telegram 把消息投递给 Cloudflare Worker。Worker 验证权限后写入 D1�
 - **Muse**，且本仓库已放在工作区（`~/workspace/muse-telegram-bridge`）。
 - **一个免费 Cloudflare 账号**——不用绑卡、不用域名。建议开两步验证（D1 里存着消息文本）。账号需要一个 `workers.dev` 子域名（没有的话在后台点一次即可）。
 - **一个专用 Telegram bot**，用 [@BotFather](https://t.me/BotFather) 的 `/newbot` 新建。请用新 bot：webhook 投递与 `getUpdates` 轮询冲突（HTTP 409）。**隐私模式保持开启**（默认）。
-- **你的 Telegram 数字 user id（部署前先拿到）**——问 [@userinfobot](https://t.me/userinfobot)，或先给新 bot 发 `/start` 再运行 `python3 tools/tg.py get-updates`（仅在设置 webhook 之前可用），然后确认哪个数字 id 是你的。启用 webhook 前须初始化 D1 白名单；空名单不接收任何人。
+- **你的 Telegram 数字 user id（部署前先拿到）**——问 [@userinfobot](https://t.me/userinfobot)，或先给新 bot 发 `/start` 再运行 `python3 tools/tg.py get-updates`（仅在设置 webhook 之前可用），然后确认哪个数字 id 是你的。Worker 是 fail-closed 的：`OWNER_IDS` 无效时丢弃所有私聊，所以不能指望部署后再从队列里读 id。
 - 在自己机器上跑脚本时：**Python 3.10+**（仅标准库，无需安装任何依赖）。
 
 ## 安装
-
-为每个 bot 配置一个专用 D1（例如 `--d1-name muse-telegram-dev-b`）。部署会应用 `worker/schema.sql` 并初始化空白名单。
 
 三条路线终点相同：部署好的 Worker + D1 队列、Muse hook、Telegram webhook。选一条路线完成 Cloudflare 侧，然后做[共同步骤](#共同步骤hookwebhook验证)。
 
@@ -123,14 +121,15 @@ Telegram 把消息投递给 Cloudflare Worker。Worker 验证权限后写入 D1�
    python3 tools/tg.py set-webhook --url https://<worker>/tg-webhook --secret-file webhook-secret.txt
    python3 tools/tg.py get-webhook-info
    ```
-4. **端到端验证。** 给 bot 发一条私聊，确认 agent 唤醒、队列完成。再试群里的 `/ask@本Bot`；陌生人应被忽略。
+4. **端到端验证。** 给 bot 发一条私聊：即时确认 → 约 5 秒内 agent 唤醒 → 输入中 → 答案。`python3 tools/queue.py stats` 里那行应走完 `pending → processing → done`。再测群里 @bot，并确认陌生人私聊会被忽略。
+5. **可选：Worker 侧即时确认。** 给 Worker 加 `BOT_TOKEN` secret（后台 Worker → Settings → Variables，或 `wrangler secret put BOT_TOKEN`），确认消息由 Worker 在 agent 唤醒前发出。重部署不会丢（`keep_bindings`）。
 
 ## 使用
 
 **和 bot 对话**
 
 - 私聊（主人）：完整的 Muse 能力——随便问，也可以发图片/文档/语音（agent 会下载查看）。
-- 群聊：主人和白名单成员可发送 `/ask@本Bot` 或回复 bot。主人可明确要求向合作 bot 派发适合群公开的任务。
+- 群聊：@bot 或回复 bot 的消息。所有人都能提问；只有主人能指挥行动。
 - `/start`、`/help` 在私聊可用，群里需发给本 bot。
 
 **运维桥**
@@ -144,6 +143,7 @@ python3 tools/deploy.py --bot-username <u> --bot-id <id> --owner-ids <id>  # 改
 ```
 
 - **暂停**：在 Muse 里禁用 hook；消息继续安全排在 D1 里。**恢复**：重新启用，积压按顺序排空。
+- **回滚**：`tools/tg.py delete-webhook` 立即停投递；禁用 hook；可选删 Worker 与 D1。
 
 ## 配置参考
 
@@ -154,7 +154,7 @@ python3 tools/deploy.py --bot-username <u> --bot-id <id> --owner-ids <id>  # 改
 | `CF_API_TOKEN` | 你的 Cloudflare API token（直连模式）。不设则走 Muse 连接器模式 |
 | `CF_ACCOUNT_ID` | Cloudflare 账号 id（直连模式；也可自动发现） |
 | `CF_VIA_VAULT=1` | 在 Muse 内：用 `custom.cloudflare` 保险库凭据代替明文 token |
-| `BOT_TOKEN` | 本机运行 `tg.py` 或使用 `deploy.py --set-webhook` 时的 Telegram 凭据 |
+| `BOT_TOKEN` | 可选，仅限你自己机器：启用 `deploy.py --set-webhook` |
 
 **`tools/config.json`**（`deploy.py` 写入，已 gitignore；只有 id 和 URL，无密钥）
 
@@ -163,6 +163,7 @@ python3 tools/deploy.py --bot-username <u> --bot-id <id> --owner-ids <id>  # 改
 | `d1_id` / `account_id` | D1 数据库 UUID / Cloudflare 账号 id |
 | `worker_name` / `worker_base_url` | Worker 脚本名与 `https://…workers.dev` 地址 |
 | `bot_id` / `bot_username` | Telegram bot 身份（用户名不带 @） |
+| `owner_ids` | 享有主人权限的数字 Telegram user id 列表 |
 
 **Worker 绑定**（`deploy.py` 设置或手动添加）
 
@@ -170,7 +171,8 @@ python3 tools/deploy.py --bot-username <u> --bot-id <id> --owner-ids <id>  # 改
 |---|---|---|
 | `DB` | D1 | 队列数据库 |
 | `WEBHOOK_SECRET` | secret | 与 Telegram `X-Telegram-Bot-Api-Secret-Token` 头比对的共享密钥 |
-| `BOT_USERNAME`、`BOT_ID`、`STRICT_COMMANDS`、`PARTNER_CHAT_IDS` | 变量 | bot 身份和群路由；角色读取 D1 |
+| `BOT_TOKEN` | secret（可选） | 启用 Worker 侧即时确认 |
+| `OWNER_IDS`、`BOT_USERNAME`、`BOT_ID` | 变量 | 过滤与身份 |
 
 ## 故障排查
 
@@ -179,18 +181,18 @@ python3 tools/deploy.py --bot-username <u> --bot-id <id> --owner-ids <id>  # 改
 ## 开发
 
 ```bash
-node --test worker/test.mjs                       # Worker 单元测试
+node worker/test.mjs                       # Worker 单元测试
 python3 -m unittest discover -s tests -v   # 辅助脚本、领取 SQL、doctor 与直连模式测试
 ```
 
-仓库结构：`worker/`（Worker + 表结构 + 测试）、`tools/`（deploy、doctor、queue、tg、cf_api）、`hook/`（hook 脚本 + agent 提示词）、`tests/`、`docs/`（[架构](docs/architecture.md)、[自助配置指南](docs/self-managed.md)、[故障排查](docs/troubleshooting.md)、[多桥部署](docs/multi-bridge.md)、[多 bot 协作](docs/multi-bot-orchestration.md)、[底层原理](docs/how-it-works.md)、[API key 配置](docs/cloudflare-key-setup.md)、[Workers & Pages 与 fork 导入](docs/workers-pages-setup.md)）。CI 在每次推送时跑两套测试。
+仓库结构：`worker/`（Worker + 表结构 + 测试）、`tools/`（deploy、doctor、queue、tg、cf_api）、`hook/`（hook 脚本 + agent 提示词）、`tests/`、`docs/`（[架构](docs/architecture.md)、[自助配置指南](docs/self-managed.md)、[代码审查](docs/review.md)、[故障排查](docs/troubleshooting.md)、[多桥部署](docs/multi-bridge.md)、[多 bot 协作](docs/multi-bot-orchestration.md)、[底层原理](docs/how-it-works.md)、[API key 配置](docs/cloudflare-key-setup.md)、[Workers & Pages 与 fork 导入](docs/workers-pages-setup.md)）。CI 在每次推送时跑两套测试。
 
 ## 安全
 
 - 没有 secret 头的 webhook 请求会被拒绝（常数时间比较）。
 - `/peek` 按设计公开（Muse hook 运行时没有连接器凭据），但**只返回计数**，永不返回消息内容。
-- 队列访问走你划定权限的 API token 或连接器 OAuth 凭据；把凭据放在保险库或本机环境中；妥善保管本机的 `.env` 和 `webhook-secret.txt`，不要提交到 Git。
-- 主人权限取自 D1 的 owner 角色，成员和合作 bot 都不会继承主人权限。
+- 队列访问走你划定权限的 API token 或连接器 OAuth 凭据；文件与 git 里不存任何 Cloudflare token。`.env` 与 `webhook-secret.txt` 请妥善保管（均已 gitignore）。
+- 只有 `OWNER_IDS` 里的数字 `user_id` 享有主人待遇；用户名与自称身份不作数。非主人仅限问答——见 `hook/hook-prompt.md`。
 - 消息文本在 cleanup 前一直存在 D1 里；请相应保护 Cloudflare 账号（2FA）与 API token（最小权限 + TTL）。token 泄露时在后台 revoke 并换新即可，队列与 Worker 不受影响。
 
 ## 许可证

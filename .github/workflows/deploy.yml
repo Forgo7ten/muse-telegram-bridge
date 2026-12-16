@@ -1,6 +1,10 @@
 name: Deploy bridge
 
-# Manual workflow. Use a separate Worker/D1 and webhook secret for each bot.
+# Fork-friendly deployment: add CF_API_TOKEN / CF_ACCOUNT_ID (and
+# optionally BOT_TOKEN) as repository secrets, then run this workflow
+# manually. It performs the same deployment as running
+# tools/deploy.py locally. See docs/workers-pages-setup.md.
+
 on:
   workflow_dispatch:
     inputs:
@@ -11,23 +15,14 @@ on:
         description: "Telegram bot numeric id"
         required: true
       owner_ids:
-        description: "Initial owner IDs (only used for an empty allowlist)"
+        description: "Owner Telegram user ids, comma-separated"
         required: true
       worker_name:
         description: "Worker script name"
-        required: true
+        default: "muse-telegram-worker"
       d1_name:
-        description: "Dedicated development D1 database name"
-        required: true
-      partner_bot_ids:
-        description: "Initial partner bot IDs (optional, comma-separated)"
-        required: false
-      partner_chat_ids:
-        description: "Permitted group IDs (optional, negative numbers)"
-        required: false
-
-permissions:
-  contents: read
+        description: "D1 database name"
+        default: "muse-telegram-queue"
 
 jobs:
   deploy:
@@ -37,43 +32,30 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Deploy Worker and D1
-        shell: bash
+      - name: Preflight (token + permissions)
         env:
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+        run: python3 tools/doctor.py || true
+      - name: Deploy Worker + D1
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          INPUT_USERNAME: ${{ inputs.bot_username }}
-          INPUT_BOT_ID: ${{ inputs.bot_id }}
-          INPUT_OWNER_IDS: ${{ inputs.owner_ids }}
-          INPUT_WORKER: ${{ inputs.worker_name }}
-          INPUT_D1: ${{ inputs.d1_name }}
-          INPUT_PARTNER_BOTS: ${{ inputs.partner_bot_ids }}
-          INPUT_PARTNER_CHATS: ${{ inputs.partner_chat_ids }}
         run: |
-          set -euo pipefail
-          if [[ ! "$WEBHOOK_SECRET" =~ ^[A-Za-z0-9_-]{1,256}$ ]]; then
-            echo "Set a persistent WEBHOOK_SECRET in your GitHub repository secrets."
-            exit 1
-          fi
-          umask 077
-          printf '%s\n' "$WEBHOOK_SECRET" > webhook-secret.txt
-          EXTRA=()
-          if [[ -n "$BOT_TOKEN" ]]; then EXTRA+=(--set-webhook); fi
+          set -e
+          EXTRA=""
+          if [ -n "$BOT_TOKEN" ]; then EXTRA="--set-webhook"; fi
           python3 tools/deploy.py \
-            --bot-username "$INPUT_USERNAME" \
-            --bot-id "$INPUT_BOT_ID" \
-            --owner-ids "$INPUT_OWNER_IDS" \
-            --worker-name "$INPUT_WORKER" \
-            --d1-name "$INPUT_D1" \
-            --partner-bot-ids "$INPUT_PARTNER_BOTS" \
-            --partner-chat-ids="$INPUT_PARTNER_CHATS" \
-            "${EXTRA[@]}"
-      - name: Publish non-secret bridge config
+            --bot-username "${{ inputs.bot_username }}" \
+            --bot-id "${{ inputs.bot_id }}" \
+            --owner-ids "${{ inputs.owner_ids }}" \
+            --worker-name "${{ inputs.worker_name }}" \
+            --d1-name "${{ inputs.d1_name }}" $EXTRA | tee deploy-output.json
+      - name: Publish config for the Muse side
         run: |
           echo "## Bridge config (copy into Muse tools/config.json)" >> "$GITHUB_STEP_SUMMARY"
           echo '```json' >> "$GITHUB_STEP_SUMMARY"
           cat tools/config.json >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "If BOT_TOKEN was not provided, use the matching webhook secret in your local tg.py set-webhook." >> "$GITHUB_STEP_SUMMARY"
+          echo "Webhook secret was generated in the runner; if BOT_TOKEN was set the webhook is already configured. Otherwise set it from Muse with tg.py using a fresh secret: re-run deploy.py there or set WEBHOOK_SECRET in the dashboard and mirror it into webhook-secret.txt." >> "$GITHUB_STEP_SUMMARY"
