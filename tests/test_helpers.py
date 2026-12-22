@@ -152,6 +152,9 @@ class ClaimSqlTest(unittest.TestCase):
             " VALUES ('c1',1001,7,100,'{}','processing',?,?,'fresh',1)", (now, now))
         self.db.commit()
 
+    def tearDown(self):
+        self.db.close()
+
     def claim(self, token, limit):
         self.db.execute(
             "UPDATE updates SET status='processing', claimed_at=CAST(strftime('%s','now') AS INTEGER), claim_token=?, attempts=attempts+1"

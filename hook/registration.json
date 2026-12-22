@@ -1,1 +1,12 @@
-{"_comment":"Parameters for Muse's hooks.add. Copy telegram-queue.sh to ~/hooks/scripts/ first, pass the full text of hook-prompt.md as prompt, dry_run, then enable. See hook/README.md.","env":{"TELEGRAM_BRIDGE_CONFIG":"~/workspace/muse-telegram-bridge/tools/config.json","TELEGRAM_BRIDGE_NAME":"default"},"id":"telegram-queue","poll_interval_secs":5,"prompt_file":"hook/hook-prompt.md","script_path":"~/hooks/scripts/telegram-queue.sh","script_timeout_secs":30}
+{
+  "_comment": "Parameters for Muse's hooks.add. Copy telegram-queue.sh to ~/hooks/scripts/ first, pass the full text of hook-prompt.md as prompt, dry_run, then enable. See hook/README.md.",
+  "id": "telegram-queue",
+  "script_path": "~/hooks/scripts/telegram-queue.sh",
+  "poll_interval_secs": 5,
+  "script_timeout_secs": 30,
+  "prompt_file": "hook/hook-prompt.md",
+  "env": {
+    "TELEGRAM_BRIDGE_CONFIG": "~/workspace/muse-telegram-bridge/tools/config.json",
+    "TELEGRAM_BRIDGE_NAME": "default"
+  }
+}

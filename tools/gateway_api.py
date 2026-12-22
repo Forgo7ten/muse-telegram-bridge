@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Client for the VPS gateway HTTP API (agent side, stdlib only).
 
 Config (non-secret ids) lives in config.json next to this file:
