@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "muse-telegram-bridge"
+version = "0.2.0"
+description = "Telegram bridge for Muse: VPS gateway (Python) + Muse hook/agent tools"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+# Runtime is intentionally stdlib-only (gateway, tools, tests): the
+# workload is long-polling + SQLite + small JSON APIs, which the
+# standard library covers well, and zero dependencies keep the VPS
+# deployment and the Muse VM install trivially reproducible.
+# uv is the project/environment manager (uv sync --frozen, uv run);
+# add dependencies here only when one earns its place. hatchling is a
+# build-time-only dependency.
+dependencies = []
+
+[project.scripts]
+muse-telegram-gateway = "muse_telegram_gateway.gateway:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/muse_telegram_gateway"]

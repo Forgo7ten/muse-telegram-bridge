@@ -1,9 +1,17 @@
 __pycache__/
 *.pyc
 tools/config.json
-webhook-secret.txt
-webhook.json
-worker-base-url.txt
+tools/config-*.json
 .env
 .venv/
-wrangler.toml
+# VPS gateway: real config (bot tokens), database (message plaintext),
+# client tokens - never commit
+vps/config.json
+gateway.db
+gateway.db-wal
+gateway.db-shm
+*.db
+*.db-wal
+*.db-shm
+client-token
+client-token.txt

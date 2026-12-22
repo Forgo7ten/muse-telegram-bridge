@@ -1,0 +1,47 @@
+[Unit]
+Description=Muse telegram bridge VPS gateway
+After=network-online.target
+Wants=network-online.target
+# Crash-loop guard: if the gateway fails to start 5 times within
+# 5 minutes (bad config, revoked token with verify_bots, ...),
+# stop restarting and leave it failed for a human instead of
+# hammering Telegram / filling the journal forever.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=muse-bridge
+Group=muse-bridge
+WorkingDirectory=/opt/muse-telegram-bridge
+# uv-managed environment: `uv sync --frozen` in the checkout creates
+# .venv with the muse-telegram-gateway entry point. The gateway
+# itself is stdlib-only, so the venv mainly pins the Python version.
+ExecStart=/opt/muse-telegram-bridge/.venv/bin/muse-telegram-gateway --config /etc/muse-telegram-gateway/config.json
+Restart=on-failure
+RestartSec=3
+# Resource caps: the gateway is a few poller threads + SQLite, so
+# these are generous headroom, not tight tuning -- they exist so a
+# bug or abuse spike cannot take the whole VPS down with it.
+MemoryMax=512M
+CPUQuota=50%
+TasksMax=128
+# One socket per bot poller + HTTP clients; 4096 is ample.
+LimitNOFILE=4096
+# Give in-flight requests / SQLite a bounded window to finish on
+# stop/restart before systemd escalates to SIGKILL.
+TimeoutStopSec=15
+# Hardening: the config (bot tokens) and DB (message plaintext) are
+# the crown jewels; keep the process boxed in.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/muse-telegram-gateway
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

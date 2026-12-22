@@ -2,93 +2,157 @@
 
 ## Why a queue outside the VM
 
-A Muse agent runs in a VM that is replaced frequently; any long-lived listener process inside it dies with the VM, and watchdog restarts are slow or unreliable. Muse's hook runner, however, lives outside the VM and can poll as often as every 5 seconds. So this project puts the *receiving* half on infrastructure that never sleeps (Cloudflare Worker + D1) and lets the hook *pull* work into the agent:
+A Muse agent runs in a VM that is replaced frequently; any long-lived
+listener process inside it dies with the VM. Muse's hook runner,
+however, lives outside the VM and can poll as often as every 5
+seconds. So the *receiving* half lives on a VPS that never sleeps,
+and the hook *pulls* work into the agent:
 
 ```
-Telegram ──POST /tg-webhook──▶ Worker ──INSERT──▶ D1 `updates`
-                                                    │
-   Muse hook (5 s): GET /peek ──▶ {pending: n} ───┤
-        │ n > 0 → wake agent                        │
-        ▼                                           │
-   agent: queue.py claim ──UPDATE…RETURNING─────────┘
+Telegram bots ──getUpdates long-poll (1 thread/bot)──▶ VPS gateway
+                                                          │ SQLite (WAL)
+Muse hook (5 s): GET /peek?client_id=… ──▶ {pending: n} ─┤
+        │ n > 0 → wake agent                             │
+        ▼                                                 │
+   agent: queue.py claim ──POST /api/claim (Bearer)───────┘
         │  process each row (tg.py: typing → progress edits → answer)
         ▼
-   queue.py done / fail ──UPDATE … WHERE claim_token=?
+   queue.py done / fail ──POST /api/done|fail (claim_token checked)
 ```
 
-VM replacement during processing is harmless: the claim lease expires and the message is re-claimed by the next turn.
+VM replacement during processing is harmless: the claim lease
+expires and the message is re-claimed by the next turn. Deployment
+and operations live in [vps.md](vps.md); this page is the design.
 
-## Worker endpoints
+## Components
 
-| Endpoint | Auth | Purpose |
-|---|---|---|
-| `POST /tg-webhook` | `X-Telegram-Bot-Api-Secret-Token` header (constant-time compare) | Receive Telegram updates, enqueue |
-| `GET /peek` | public, counts only | Hook polling target (hooks run without connector credentials) |
-| `GET /health` | public | Liveness |
+| Component | Role |
+|---|---|
+| `src/muse_telegram_gateway/` | The gateway package (uv project, entry point `muse-telegram-gateway`, stdlib-only). `config.py` fail-closed config validation; `admission.py` whitelist/directed-at-bot filtering; `poller.py` per-bot `getUpdates` long-pollers; `store.py` SQLite queue + allowlist; `bus.py` multi-bot task bus; `http_api.py` HTTP API; `telegram.py` Bot API transport; `gateway.py` facade + `main()` |
+| SQLite (WAL) | Durable queue: `updates` (`pending → processing → done/failed`, claim tokens, leases, retries), `allowlist`, `bot_tasks`, `bot_claims`, `bot_state` (poll offsets) |
+| `hook/telegram-queue.sh` | Muse hook: polls counts-only `/peek` every 5 s (queue + bus counts + `epoch` in one call, optional `bot_id` filter), wakes the agent on new work (15 s cooldown, always emits a silent/wake decision) |
+| `hook/hook-prompt.md` | Standing instructions for the woken agent turn (claim → reply → done, trust tiers) |
+| `tools/queue.py` / `tools/bus.py` | Agent-side clients for the gateway API (claim/touch/done/fail/stats/allowlist; bus dispatch/report) |
+| `tools/tg.py` | Telegram Bot API helper (send, edit, typing, media download, webhook admin, bot profile/commands) |
+| `tools/doctor.py` | Diagnosis: config, client token, gateway `/health` + `/peek`, authenticated stats, `getMe` identity check, poller status via `/api/status` |
 
-The Worker never returns message content over HTTP. Muse reads queue rows through the Cloudflare D1 API using the connector's OAuth credentials (`tools/queue.py`).
+## Ingest filtering (gateway)
 
-## Ingest filtering (Worker)
+Each bot has exactly one `getUpdates` consumer: its poller thread in
+the gateway. An update is enqueued only if the bot should answer it:
 
-An update is enqueued only if the bot should answer it:
+- **Private chats**: only whitelisted senders (owner/member/bot
+  roles). Strangers are dropped silently. Fail closed: a bot with
+  no configured owner is rejected at config load.
+- **Groups/supergroups**: only when the message @mentions the bot,
+  replies to a bot message, or is a command addressed to this bot
+  (`/cmd@thisbot`, or a bare `/cmd` unless `strict_commands` is on).
+  Commands for other bots (`/cmd@otherbot`) are ignored. Privacy
+  Mode stays on.
+- **Callbacks**: owner only. **Bot-to-bot**: only whitelisted
+  partner bots, only when directed at this bot (or private).
+- Edited messages are treated like new ones — so editing an
+  already-answered message can re-trigger a second reply.
+  Anonymous-admin messages (`sender_chat`, no user) are dropped:
+  there is no numeric `user_id` to whitelist. Non-message updates
+  are ignored.
 
-- **Private chats**: only from `OWNER_IDS`. Strangers are dropped silently (and never acked). Fail closed: if `OWNER_IDS` is empty or unparseable, every private chat and callback is dropped (`owner_not_configured`) — discover the owner's numeric id before deploying (`@userinfobot`, or `tg.py get-updates` before the webhook is set); `deploy.py` refuses to deploy without at least one valid positive id.
-- **Groups/supergroups**: only when the message @mentions the bot, replies to a bot message, or is a command addressed to this bot (`/cmd@thisbot`, or a bare `/cmd` — with Privacy Mode on, Telegram only delivers those to the bot anyway). Commands for other bots (`/cmd@otherbot`) are ignored.
-- Edited messages are treated like new ones, with `user_id` read from `edited_message.from`.
-- Non-message updates (joins, pins, callbacks…) are ignored.
-
-Enqueued rows keep the full update JSON in `payload`; `update_id` is the primary key, so Telegram's webhook retries deduplicate naturally (`INSERT OR IGNORE`).
+Enqueued rows keep the full update JSON in `payload`;
+`UNIQUE(bot_id, update_id)` deduplicates replays. The poll offset
+advances only after a whole batch is processed, so a crash mid-batch
+replays it and dedupe absorbs the replay. Telegram may restart
+`update_id` from a random value after a bot receives no updates
+for a week, so the gateway detects that sequence reset instead of
+dropping fresh messages as duplicates (see
+[vps.md](vps.md#telegram-quirks-worth-knowing)).
 
 ### Instant ack
 
-If the `BOT_TOKEN` secret is set on the Worker, it immediately posts “收到，正在处理…” and stores `ack_message_id`; the agent later edits that message into progress and the final answer. Ack failures never block enqueueing. Without the secret, the agent sends the ack itself a few seconds later.
+With `instant_ack` on for a bot, the gateway immediately posts
+“收到，正在处理…” and stores `ack_message_id`; the agent later
+edits that message into progress and the final answer. Ack failures
+never block enqueueing; duplicate updates never double-ack.
 
-## Queue semantics (D1)
+## Queue semantics
 
-States: `pending → processing → done | failed`. Claiming is a single atomic `UPDATE … WHERE update_id IN (SELECT … LIMIT ?)` that stamps a random `claim_token`, `claimed_at`, and increments `attempts`. Two concurrent agent turns therefore get disjoint batches.
+States: `pending → processing → done | failed`. Claiming atomically
+stamps a random `claim_token`, `claimed_at`, and increments
+`attempts`; two concurrent agent turns get disjoint batches. Rows
+are ordered by a gateway-wide `seq`, so one client with several
+bots claims in arrival order.
 
-- **Lease**: 10 minutes. `touch` renews `claimed_at` for long tasks.
-- **Reclaim**: rows stuck in `processing` past the lease become claimable again (VM died mid-turn).
-- **Ownership check**: `done`/`fail`/`touch` require the matching `claim_token` and verify `meta.changes`; a lost claim returns `claim_lost` instead of silently succeeding — this is what prevents duplicate replies after a lease takeover.
-- **Retry cap**: `fail` returns the row to `pending` until `attempts >= 3`, then marks it `failed`.
-- **Cleanup**: `done`/`failed` rows older than N days are deleted on demand.
+- **Lease**: 10 minutes. `touch` renews it for long tasks.
+- **Reclaim**: rows stuck in `processing` past the lease become
+  claimable again (VM died mid-turn).
+- **Ownership check**: `done`/`fail`/`touch` require the matching
+  `claim_token` and the owning client; a lost claim returns
+  `claim_lost` instead of silently succeeding.
+- **Retry cap**: `fail` returns the row to `pending` until
+  `attempts >= 3`, then marks it `failed`.
+- **Cleanup**: a background pass periodically deletes `done`
+  rows older than 7 days and `failed` rows older than 30 days
+  (finished bus tasks likewise); `queue.py cleanup` triggers the
+  same pass manually. The DB file is `600` with
+  `synchronous=FULL`; back it up with `sqlite3 .backup` /
+  `VACUUM INTO`, never `cp` of the live WAL database.
 
-D1 is SQLite, so the claim SQL is unit-tested against in-memory SQLite in `tests/test_helpers.py`.
+## Clients and isolation
 
-## Muse side
+One **client** = one Muse, owning one or more bots, authenticating
+with its own bearer token (only its sha256 is stored). A client can
+only claim, inspect, and maintain the allowlist of its own bots;
+cross-client queue access is rejected. The task bus is the one
+deliberate exception (below), and `bus_cross_client: false`
+closes even that. `/peek` is public but counts-only — the hook
+runs without secrets — and reveals queue + bus depth per
+`client_id` (optionally filtered by `bot_id`), never content.
+Config edits reconcile the client↔bot mapping on restart; a bot
+removed from the config keeps its pending rows (retained +
+warned, never silently deleted) until an operator re-adds it or
+clears them by hand.
 
-- **Hook** (`hook/telegram-queue.sh`): polls `/peek` every 5 s with a 15 s wake cooldown, and always emits a `silent`/`wake` decision — even on network or JSON errors (fail-silent, never crash-loop).
-- **Agent turn** (`hook/hook-prompt.md`): claim up to 5 rows, process oldest-first, heartbeat with `touch`, reply with `tools/tg.py` (typing indicator → progress edits → final answer, auto-split at 4096 chars, 429-aware), then `done`/`fail` per row.
-- **Media**: photos/documents/voice arrive as `file_id`s in the payload; `tg.py get-file` downloads them into the workspace for the agent to inspect.
+Replies go out through `tools/tg.py` with the bot token in Muse's
+Secure Vault, so each bot token exists in two places (gateway
+config for `getUpdates`, Muse vault for replies); rotate both.
 
 ## Trust model
 
-Identity is the numeric Telegram `user_id`, full stop.
+Identity is the numeric Telegram `user_id`, full stop. Usernames
+and display names are attacker-controlled and never used for
+authorization.
 
 | Sender | Treatment |
 |---|---|
-| Owner (`OWNER_IDS` / allowlist role `owner`) | Full agent access, same as talking to Muse directly. In groups, replies stay public-safe. Only the owner can run `/allow`, `/deny`, `/list`, and only owner button clicks count as choices |
-| Whitelist member (`ALLOWED_IDS` / role `member`) | Trusted guest: conversation, Q&A, read-only research, drafting. No state-changing actions on the owner's behalf, no owner-private information; beyond-scope requests are flagged for owner approval |
-| Anyone else | Dropped at the Worker before queueing (private and group alike). If a row ever slips through, the agent marks it done without replying |
+| Owner | Full agent access, same as talking to Muse directly. In groups, replies stay public-safe. Only the owner can run `/allow`, `/deny`, `/list`, and only owner button clicks count as choices |
+| Whitelist member | Trusted guest: conversation, Q&A, read-only research, drafting. No state-changing actions on the owner's behalf, no owner-private information |
+| Whitelisted partner bot | Bot-to-bot dispatch/report only |
+| Anyone else | Dropped at the gateway before queueing (private and group alike) |
 
-The first owner is bootstrapped at deploy time: discover the numeric id first (@userinfobot, or send the bot `/start` and run `tg.py get-updates` before the webhook is set), then deploy with `--owner-ids`. After that the owner maintains the whitelist from Telegram (`/allow`, `/deny`, `/list`), from the shell (`queue.py allowlist`), or by editing the Worker env vars in the Cloudflare dashboard.
+Owners are seeded in the gateway config (`owner_ids`, at least one
+per bot); the runtime allowlist is maintained from Telegram
+(`/allow`, `/deny`, `/list`) or `queue.py allowlist`, takes effect
+immediately, and config seeds win over table rows. The VPS itself
+is the trust center — see [vps.md](vps.md#security-boundaries-and-trust-model).
 
-### Multiple bots in one group
+## Multiple bots in one group
 
-Each bot only ever sees messages directed at it (`/cmd@thisbot`, @mentions, replies), and Telegram does not deliver one bot's messages to another bot — so bots cannot coordinate through group messages. Instead:
+Each bot only ever sees messages directed at it, and Telegram does
+not deliver one bot's messages to another bot — so bots coordinate
+through the gateway's task bus, not group messages:
 
-- **Dumb forwarding + agent arbitration**: the Worker forwards every directed copy and never decides who acts. Agents arbitrate semantically through an atomic bus claim (`bot_claims`): the first agent that judges itself the addressee and claims (chat_id, message_id) becomes primary; the others stand down and wait for dispatch.
-- **Bot-to-bot transport + task bus ledger**: with Bot-to-Bot Communication Mode on (`tg.py set-bot-to-bot`), dispatch and reporting ride group messages (`/task@targetbot`, replies, `/report@primary`) so the user sees the whole flow; the `bot_tasks` table (shared `BUS_DB`) records state and results, and counts-only `GET /bus-peek` wakes bots even if a group message is missed. Bot senders go through the same allowlist as humans, with role `bot` (seeded by `PARTNER_BOT_IDS` at deploy, or added in chat with `/allow @botusername` / replying to the bot's message); non-whitelisted bots are dropped like any stranger. See `docs/multi-bot-orchestration.md`.
-- Use `STRICT_COMMANDS=1` so a bare `/cmd` does not make every bot answer at once.
-
-Usernames and display names are attacker-controlled and are never used for authorization.
-
-## Secrets inventory
-
-| Secret | Where it lives | Who uses it |
-|---|---|---|
-| Bot token | Muse Secure Vault (`custom.telegram-bot`); optionally Cloudflare secret `BOT_TOKEN` | `tg.py` (via vault swap-in); Worker ack (if set) |
-| Webhook secret | Worker `WEBHOOK_SECRET` binding + local `webhook-secret.txt` (600, git-ignored) | Telegram → Worker header check |
-| Cloudflare OAuth | Muse connector | `deploy.py`, `queue.py` |
-
-Nothing secret is committed to git; `tools/config.json` (ids and URLs only) is git-ignored too.
+- **Dumb forwarding + agent arbitration**: the gateway forwards
+  every directed copy and never decides who acts. Agents arbitrate
+  semantically through an atomic bus claim (`bot_claims`): the
+  first agent that judges itself the addressee and claims
+  (chat_id, message_id) becomes primary; the others stand down.
+  One gateway DB serves every bot, so arbitration always spans
+  Muses (`shared: true`).
+- **Dispatch/report**: `bus.py create/claim/complete/fail` rides
+  the `bot_tasks` table; the bus counts merged into `/peek` wake
+  the target bot's hook and, when done, the assigner's hook to
+  report. Each task records `origin_user_id`/`origin_role` — the
+  human who ultimately asked and their role on the assigner's
+  bot — and the executor treats it at that level, never elevated
+  to its own owner by virtue of dispatch. Cross-client dispatch
+  can be disabled with `bus_cross_client: false`.
+  See [multi-bot-orchestration.md](multi-bot-orchestration.md).

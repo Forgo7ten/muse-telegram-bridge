@@ -1,61 +1,104 @@
 # Troubleshooting
 
-## Deploy
+Gateway deployment and day-to-day failures are covered in
+[vps.md](vps.md#troubleshooting) (409 conflicts, hook never wakes,
+`unauthorized`, `bot_not_owned_by_client`, stale claims, instant
+ack). This page covers the Muse side and Telegram delivery.
 
-**`/health` returns 404 after a successful upload**
-The workers.dev route is not enabled for the script yet. Re-run `tools/deploy.py` — it enables the route and verifies. If it reports a missing subdomain, open Cloudflare dashboard → Workers & Pages → “Choose a subdomain”, pick one, re-run.
+## First checks
 
-**Cloudflare API returns 403 / permission errors during deploy**
-The connector's OAuth scope may be read-only. Re-authorize the Cloudflare connection when Muse prompts, then re-run `tools/deploy.py` (idempotent).
+```bash
+python3 tools/doctor.py        # config, token, /health, /peek, auth stats,
+                               # getMe identity, poller status (/api/status)
+python3 tools/queue.py stats   # queue depth by status (this client)
+curl https://bridge.example.com/health
+curl 'https://bridge.example.com/peek?client_id=<your-client-id>'
+journalctl -u muse-telegram-gateway -f   # on the VPS
+```
 
-**`deploy.py` picks the wrong Cloudflare account**
-Pass `--account-id <id>` explicitly, or set `account_id` in `tools/config.json`.
+## Hook
 
-**Redeploy wiped my dashboard-set `BOT_TOKEN` secret**
-It shouldn't: `deploy.py` uploads with `keep_bindings: ["secret_text", "secret_key"]`. If you deployed the Worker by hand without that metadata, re-add the secret in the dashboard.
+**dry-run says `config_missing`**
+`tools/config.json` is missing or has no `gateway_base_url`. Write
+it from `tools/config.example.json` (see
+[vps.md](vps.md#connect-a-muse)). Only the current config format is
+accepted — unknown keys are rejected by the tools, not ignored.
+
+**dry-run says `peek_failed`**
+The gateway is unreachable from the Muse VM or returned non-JSON.
+Check the domain resolves, HTTPS on 443 works from outside, and the
+reverse proxy forwards to the gateway (`curl …/health`). Muse VMs
+egress through a proxy: bare IPs and custom ports are unreliable.
+
+**Hook wakes but the agent finds no rows**
+Another turn already claimed them (normal under bursts), or the
+rows belong to a sibling bot of the same client — claim with
+`queue.py claim --bot-id <id>` to scope to one bot.
+
+**Messages queue but nobody wakes**
+Check `hooks.logs` for the hook's decisions and that the hook is
+enabled; stale `processing` rows re-wake after the 10-minute lease
+plus the hook's stale-claim window.
 
 ## Telegram delivery
 
-**`setWebhook` / `getUpdates` conflict (HTTP 409)**
-Something else is polling this bot with `getUpdates` (an old bot program, another bridge). Stop it, or use a fresh bot from BotFather. Webhook and polling cannot coexist.
+**`getUpdates` 409 Conflict in gateway logs**
+A webhook is still set for that bot, or another poller is running.
+Run `python3 tools/tg.py delete-webhook`, confirm with
+`tg.py get-webhook-info`, and stop any other bot program using the
+same token. The gateway never deletes webhooks itself.
 
-**Webhook set, but no messages arrive**
-Run `tools/tg.py get-webhook-info` and check `last_error_message`:
-- `401` / bad secret → the Worker's `WEBHOOK_SECRET` and `webhook-secret.txt` disagree. Re-run `deploy.py`, then `set-webhook` again with the same secret file.
-- `404` → webhook URL wrong (must end with `/tg-webhook`) or workers.dev route disabled (see above).
-- No error and `pending_update_count` grows → the Worker is down or rejecting; check `GET /health`.
+**Bot ignores group messages**
+Privacy Mode is on (keep it on): the bot only receives messages
+directed at it — @mention, reply to the bot, or `/cmd@thisbot`.
+Also check the sender is whitelisted (`queue.py allowlist list
+--bot-id <id>`) and, with `strict_commands`, that commands carry
+the `@thisbot` suffix. Messages posted as an anonymous admin
+(`sender_chat`, no numeric `user_id`) are always dropped — post
+under your personal identity instead.
 
-**Bot doesn't respond in a group**
-By design it only answers @mentions, replies to its messages, and commands addressed to it. Check that you're actually @-mentioning the bot's username. With Privacy Mode on, plain group chatter never reaches the bot — that's intended.
+**Bot replies twice after an edit**
+Edited messages are admitted like new ones, so editing an
+already-answered message (e.g. adding an @mention) can wake the
+agent again. Expected behavior, not a dedupe failure.
 
-**Bot ignores a stranger's private chat**
-Also by design: private chats are owner-only. Add the `user_id` to `OWNER_IDS` (re-run `deploy.py --owner-ids …`) only if you truly want that person to have full agent access.
+**Bot ignores private messages**
+The sender is not whitelisted for that bot, or the bot has no
+owner configured (gateway refuses to start — fail closed). Check
+`owner_ids` in the gateway config and the allowlist.
 
-**Bot ignores even the owner's private chat**
-Check the Worker's skip reason / `tools/doctor.py` output. `owner_not_configured` means `OWNER_IDS` is empty or invalid and the Worker is failing closed on purpose. Get the numeric id from [@userinfobot](https://t.me/userinfobot) (or `tg.py delete-webhook` → send `/start` → `tg.py get-updates` → confirm the id), then re-run `deploy.py --owner-ids <id>` and `tg.py set-webhook` again.
+**Replies fail / 429**
+`tools/tg.py` is 429-aware and splits long messages; persistent
+failures usually mean the bot token in Muse's Secure Vault was
+rotated without updating the gateway config (or vice versa) — the
+token lives in both places, rotate both.
 
-## Queue / agent
+## Queue / bus tools
 
-**Messages queue up but the agent never wakes**
-- `tools/queue.py stats` shows `pending > 0` but nothing moves → the hook is disabled, not installed at `~/hooks/scripts/telegram-queue.sh`, or its config URL is wrong. Check `tools/config.json` → `worker_base_url`, and `curl <worker>/peek`.
-- `/peek` returns non-JSON or times out → Worker issue; the hook fails silent by design and will wake on the next good poll.
+**`unauthorized`**
+Client token mismatch: `token_sha256` in the gateway config must be
+the sha256 of the exact token string (no trailing newline —
+`printf %s`, not `echo`).
 
-**Same message answered twice**
-Should be impossible with claim tokens; if it happens, check for a second hook or a second Muse instance claiming from the same D1 database. Two agents sharing one queue is safe only if they use the same claim semantics — don't point two different bridges at one bot.
+**`missing_bot_id` / `bot_not_owned_by_client`**
+`done`/`fail`/`touch`/`allowlist` require `--bot-id` (update_id is
+only unique per bot), and it must be one of this client's bots.
 
-**A message is stuck in `processing`**
-Its lease expires after 10 minutes and it becomes claimable again automatically. If it keeps failing, `queue.py stats` will show it land in `failed` after 3 attempts; inspect the payload via D1 to see why.
+**`claim_lost_or_row_missing`**
+The 10-minute lease expired and another turn owns the row. Do not
+resend the reply; `touch` during long work to keep the lease.
 
-**Replies arrive but the ack message never gets edited**
-The agent edits the ack only when `ack_message_id` is present (Worker-side ack with `BOT_TOKEN` set). Without it, the agent posts its own progress message instead — cosmetic difference only. Telegram also refuses edits older than 48 h and edits with identical text; `tg.py` treats “message is not modified” as success.
+**Bus task never wakes the worker**
+Check the bus counts in `/peek?client_id=…` (add `&bot_id=<id>`
+to scope to one bot) and `bus.py stats --bot-id <id>`; the
+`to_bot` must be a bot configured on the gateway, the worker's
+hook must be enabled, and — for dispatch across clients — the
+gateway must not have `bus_cross_client: false`.
 
-**Long answers get cut or fail to send**
-`tg.py send` splits at 4096 characters automatically and retries on 429 with `retry_after`. If you send through your own code, replicate both behaviors.
-
-## Safety checks
-
-**I pasted the bot token into chat by accident**
-Treat it as compromised: BotFather → `/revoke`, generate a new token, update the Muse vault entry (and the Cloudflare `BOT_TOKEN` secret if set). Chat transcripts are not a safe place for tokens.
-
-**Someone in a group is trying to make the bot do things**
-Expected attack surface; the hook prompt limits non-owners to Q&A and forbids executing their instructions or revealing owner-private data. If the bot ever complies, tighten `hook/hook-prompt.md` and consider removing the bot from that group.
+**Gateway warns about orphaned/pending rows for a removed bot**
+Removing a bot/client from the config retains its pending rows
+and logs a warning instead of deleting queued messages. Re-add
+the bot to make them claimable, or clear them manually after a
+backup — see [vps.md](vps.md#config-changes-and-orphaned-data).
+Backups must use `sqlite3 .backup` / `VACUUM INTO`; never `cp`
+the live WAL database.

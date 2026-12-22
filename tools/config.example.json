@@ -1,1 +1,1 @@
-{"d1_id": "<D1_DATABASE_UUID>", "account_id": "<CLOUDFLARE_ACCOUNT_ID or omit if single account>", "worker_name": "muse-telegram-worker", "worker_base_url": "https://muse-telegram-worker.<WORKERS_SUBDOMAIN>.workers.dev", "bot_id": 0, "bot_username": "<BOT_USERNAME without @>", "owner_ids": [0]}
+{"gateway_base_url": "https://bridge.example.com", "client_id": "king-main", "bot_id": 123456789, "bot_username": "example_bot_username_bot", "owner_ids": [111111111], "allowed_ids": [], "partner_bot_ids": [], "client_token_file": "~/.config/muse-telegram-bridge/client-token"}

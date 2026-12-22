@@ -9,11 +9,12 @@ Never print request URLs.
 Commands:
   tg.py get-me
   tg.py get-updates [--limit <n>]   (pre-webhook: discover sender user_ids)
-  tg.py set-webhook --url https://<worker>/tg-webhook --secret-file <path>
+  tg.py set-webhook --url https://<host>/tg-webhook --secret-file <path>
   tg.py delete-webhook
   tg.py get-webhook-info
   tg.py send-message --chat-id <id> --text "..." [--reply-to <msg_id>] [--parse-mode MarkdownV2]
   tg.py edit-message --chat-id <id> --message-id <n> --text "..." [--parse-mode ...]
+  tg.py delete-message --chat-id <id> --message-id <n>
   tg.py chat-action --chat-id <id> [--action typing]
   tg.py react --chat-id <id> --message-id <n> --emoji "👍"
   tg.py answer-callback --callback-query-id <id> [--text "..."]
@@ -30,6 +31,7 @@ edit-message edits the first chunk into the target message and sends any
 remainder as follow-up messages. All commands print one JSON object.
 """
 import argparse
+import http.client
 import json
 import mimetypes
 import os
@@ -79,7 +81,39 @@ def _open(request, timeout=40.0):
 def coerce_chat_id(chat_id):
     """Telegram accepts numeric chat ids; send them as ints, not strings."""
     text = str(chat_id).strip()
-    return int(text) if re.fullmatch(r"-?\d+", text) else chat_id
+    return int(text) if re.fullmatch(r"-?[0-9]+", text) else chat_id
+
+
+def _retry_delay(result):
+    retry_after = (result.get("parameters") or {}).get("retry_after", 1) \
+        if isinstance(result.get("parameters"), dict) else 1
+    try:
+        secs = float(retry_after)
+    except (TypeError, ValueError):
+        secs = 1.0
+    return min(max(secs, 0.5), 30.0)
+
+
+def _send_json_request(request, timeout):
+    try:
+        with _open(request, timeout) as response:
+            result = read_json_response(response)
+    except urllib.error.HTTPError as exc:
+        try:
+            result = read_json_response(exc)
+        except Exception:
+            result = {"ok": False, "error_code": exc.code,
+                      "description": exc.reason or f"HTTP {exc.code}"}
+        finally:
+            exc.close()
+    except (urllib.error.URLError, TimeoutError, OSError,
+            http.client.HTTPException, ValueError) as exc:
+        reason = getattr(exc, "reason", exc)
+        return {"ok": False, "error_code": 0, "description": str(reason)}
+    if not isinstance(result, dict):
+        return {"ok": False, "error_code": 0,
+                "description": "telegram api returned non-object JSON"}
+    return result
 
 
 def call(method, params=None, timeout=40.0):
@@ -92,19 +126,11 @@ def call(method, params=None, timeout=40.0):
         request = urllib.request.Request(
             url, data=body, headers={"Content-Type": "application/json"}, method="POST"
         )
-        try:
-            with _open(request, timeout) as response:
-                result = read_json_response(response)
-        except urllib.error.HTTPError as exc:
-            try:
-                result = read_json_response(exc)
-            except Exception:
-                result = {"ok": False, "error_code": exc.code, "description": str(exc)}
+        result = _send_json_request(request, timeout)
         # 429 means Telegram did not process the request, so retrying
         # after retry_after cannot duplicate a send.
         if result.get("error_code") == 429 and attempt < 2:
-            retry_after = (result.get("parameters") or {}).get("retry_after", 1)
-            time.sleep(min(max(float(retry_after), 0.5), 30.0))
+            time.sleep(_retry_delay(result))
             continue
         return result
     return result
@@ -116,37 +142,41 @@ def call_multipart(method, fields, file_field, file_path, timeout=120.0):
         "https://api.telegram.org/bot{}/" + method, CREDENTIAL, allowed_hosts=HOSTS
     )
     boundary = "----tg" + uuid.uuid4().hex
-    body = b""
+    parts = []
     for name, value in fields.items():
         if value is None:
             continue
-        body += ("--" + boundary + "\r\n").encode()
-        body += f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode()
-        body += str(value).encode("utf-8") + b"\r\n"
+        parts.append(
+            f'--{boundary}\r\n'
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode()
+        )
+        parts.append(str(value).encode("utf-8") + b"\r\n")
     filename = os.path.basename(file_path)
+    safe_name = re.sub(r'[\r\n"\\]', "_", filename) or "file"
     ctype = mimetypes.guess_type(filename)[0] or "application/octet-stream"
     with open(file_path, "rb") as fh:
         data = fh.read()
-    body += ("--" + boundary + "\r\n").encode()
-    body += (
-        f'Content-Disposition: form-data; name="{file_field}"; filename="{filename}"\r\n'
-        f"Content-Type: {ctype}\r\n\r\n"
-    ).encode()
-    body += data + b"\r\n"
-    body += ("--" + boundary + "--\r\n").encode()
-    request = urllib.request.Request(
-        url, data=body,
-        headers={"Content-Type": "multipart/form-data; boundary=" + boundary},
-        method="POST",
+    parts.append(
+        f'--{boundary}\r\n'
+        f'Content-Disposition: form-data; name="{file_field}"; filename="{safe_name}"\r\n'
+        f'Content-Type: {ctype}\r\n\r\n'.encode()
     )
-    try:
-        with _open(request, timeout) as response:
-            return read_json_response(response)
-    except urllib.error.HTTPError as exc:
-        try:
-            return read_json_response(exc)
-        except Exception:
-            return {"ok": False, "error_code": exc.code, "description": str(exc)}
+    parts.append(data + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    body = b"".join(parts)
+    result = None
+    for attempt in range(3):
+        request = urllib.request.Request(
+            url, data=body,
+            headers={"Content-Type": "multipart/form-data; boundary=" + boundary},
+            method="POST",
+        )
+        result = _send_json_request(request, timeout)
+        if result.get("error_code") == 429 and attempt < 2:
+            time.sleep(_retry_delay(result))
+            continue
+        return result
+    return result
 
 
 def split_text(text, limit=MAX_LEN):
@@ -154,12 +184,14 @@ def split_text(text, limit=MAX_LEN):
     chunks = []
     rest = text
     while len(rest) > limit:
-        cut = rest.rfind("\n", 0, limit)
+        cut = rest.rfind("\n", 0, limit + 1)
         if cut < limit // 2:
-            cut = rest.rfind(" ", 0, limit)
+            cut = rest.rfind(" ", 0, limit + 1)
         if cut < limit // 2:
             cut = limit
-        chunks.append(rest[:cut].rstrip())
+        chunk = rest[:cut].rstrip()
+        if chunk:
+            chunks.append(chunk)
         rest = rest[cut:].lstrip("\n ")
     if rest:
         chunks.append(rest)
@@ -260,7 +292,7 @@ def edit_message(chat_id, message_id, text, parse_mode=None):
         params.pop("parse_mode", None)
         result = call("editMessageText", params)
     # "message is not modified" means the desired text is already there.
-    if not result.get("ok") and "not modified" not in str(result.get("description", "")):
+    if not result.get("ok") and "not modified" not in str(result.get("description", "")).lower():
         return {"ok": False, "error": result}
     extra_ids = []
     for chunk in chunks[1:]:
@@ -326,6 +358,10 @@ def main():
     p.add_argument("--text", required=True)
     p.add_argument("--parse-mode")
 
+    p = sub.add_parser("delete-message")
+    p.add_argument("--chat-id", required=True)
+    p.add_argument("--message-id", type=int, required=True)
+
     p = sub.add_parser("chat-action")
     p.add_argument("--chat-id", required=True)
     p.add_argument("--action", default="typing")
@@ -390,7 +426,7 @@ def main():
         result = call("setWebhook", {
             "url": args.url,
             "secret_token": secret,
-            "allowed_updates": ["message", "edited_message", "callback_query", "my_chat_member"],
+            "allowed_updates": ["message", "edited_message", "callback_query"],
             "drop_pending_updates": False,
         })
     elif args.cmd == "delete-webhook":
@@ -401,6 +437,11 @@ def main():
         result = send_message(args.chat_id, args.text, args.reply_to, args.parse_mode)
     elif args.cmd == "edit-message":
         result = edit_message(args.chat_id, args.message_id, args.text, args.parse_mode)
+    elif args.cmd == "delete-message":
+        result = call("deleteMessage", {
+            "chat_id": coerce_chat_id(args.chat_id),
+            "message_id": args.message_id,
+        })
     elif args.cmd == "chat-action":
         result = call("sendChatAction", {"chat_id": coerce_chat_id(args.chat_id), "action": args.action})
     elif args.cmd == "react":
@@ -418,6 +459,8 @@ def main():
         info = call("getFile", {"file_id": args.file_id})
         if not info.get("ok"):
             result = info
+        elif not isinstance(info.get("result"), dict) or not info["result"].get("file_path"):
+            result = {"ok": False, "error": "getFile response missing file_path"}
         else:
             file_path = info["result"]["file_path"]
             # NOTE: verify at deploy time; the file-download URL shape is
@@ -430,14 +473,27 @@ def main():
                 CREDENTIAL, allowed_hosts=HOSTS,
             )
             request = urllib.request.Request(url, method="GET")
-            with _open(request, timeout=120) as response:
-                data = response.read()
-            with open(args.out, "wb") as fh:
-                fh.write(data)
-            result = {"ok": True, "out": args.out, "bytes": len(data), "file_path": file_path}
+            try:
+                with _open(request, timeout=120) as response:
+                    written = 0
+                    with open(args.out, "wb") as fh:
+                        while True:
+                            chunk = response.read(65536)
+                            if not chunk:
+                                break
+                            fh.write(chunk)
+                            written += len(chunk)
+                result = {"ok": True, "out": args.out, "bytes": written, "file_path": file_path}
+            except urllib.error.HTTPError as exc:
+                exc.close()
+                result = {"ok": False, "error_code": exc.code,
+                          "description": exc.reason or f"HTTP {exc.code}"}
+            except (urllib.error.URLError, TimeoutError, OSError,
+                    http.client.HTTPException) as exc:
+                reason = getattr(exc, "reason", exc)
+                result = {"ok": False, "error_code": 0, "description": str(reason)}
     elif args.cmd == "get-chat":
-        cid = args.chat_id
-        result = call("getChat", {"chat_id": int(cid) if cid.lstrip("-").isdigit() else cid})
+        result = call("getChat", {"chat_id": coerce_chat_id(args.chat_id)})
         if result.get("ok"):
             c = result["result"]
             result = {"ok": True, "id": c.get("id"), "type": c.get("type"),

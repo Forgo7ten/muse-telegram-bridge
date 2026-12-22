@@ -10,35 +10,28 @@ on:
       - "docs/**"
       - "**.md"
 
-# Cancel superseded runs so private-repo minutes are not wasted.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  worker:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-      - name: Run Worker tests
-        run: node worker/test.mjs
-
-  helpers:
+  tests:
     runs-on: ubuntu-latest
     strategy:
       matrix:
         python-version: ["3.10", "3.12"]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v5
         with:
-          python-version: ${{ matrix.python-version }}
-      - name: Compile helper scripts
-        run: python -m py_compile tools/*.py
-      - name: Run helper tests
-        run: python -m unittest discover -s tests -v
+          enable-cache: true
+      - name: Sync environment (uv, frozen lockfile)
+        run: uv sync --frozen --python ${{ matrix.python-version }}
+      - name: Compile gateway package and helper scripts
+        run: uv run --frozen python -m py_compile src/muse_telegram_gateway/*.py tools/*.py
+      - name: Check gateway entry point
+        run: uv run --frozen muse-telegram-gateway --help
+      - name: Run tests
+        run: uv run --frozen python -m unittest discover -s tests -v
       - name: Check hook script syntax
         run: bash -n hook/telegram-queue.sh

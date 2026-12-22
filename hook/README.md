@@ -6,7 +6,7 @@
 
 | 文件 | 作用 |
 |---|---|
-| `telegram-queue.sh` | 轮询脚本（detector）：每 5 秒查 Worker 的 `/peek`，决定 silent / wake |
+| `telegram-queue.sh` | 轮询脚本（detector）：每 5 秒查网关的 `/peek`，决定 silent / wake |
 | `hook-prompt.md` | 唤醒时给 agent 的常驻指令（领取、信任分级、回复流程、收尾） |
 | `registration.json` | 注册参数模板（hooks.add 的入参） |
 
@@ -29,7 +29,7 @@
 
 3. 验证：`hooks.dry_run`。部署前（无 `tools/config.json`）应返回 `silent / bridge base url not configured`；部署后队列为空应返回 `silent`，有待处理消息应返回 `wake / telegram_queue_new_messages`。dry-run 不会启动 agent、不会写状态。
 
-4. 启用：`hooks.enable`。启用后每 5 秒轮询一次；`hooks.logs` 可看最近的决策记录，`hooks.disable` 随时暂停（消息继续在 D1 排队，不丢）。
+4. 启用：`hooks.enable`。启用后每 5 秒轮询一次；`hooks.logs` 可看最近的决策记录，`hooks.disable` 随时暂停（消息继续在网关队列里排队，不丢）。
 
 ## 脚本契约（改脚本时必须守住）
 
@@ -44,6 +44,6 @@
 
 ## 排障
 
-- dry-run 一直 `config_missing`：`tools/config.json` 不存在或缺 `worker_base_url`——先跑 `tools/deploy.py`。
-- dry-run `peek_failed`：Worker 不可达或返回异常——查 `tools/doctor.py` 与 Worker 的 workers.dev 路由。
+- dry-run 一直 `config_missing`：`tools/config.json` 不存在或缺 `gateway_base_url`——按 `docs/vps.md` 写 Muse 侧配置。
+- dry-run `peek_failed`：网关不可达或返回异常——查 `tools/doctor.py` 与网关域名/反向代理。
 - 启用后不唤醒：看 `hooks.logs` 的决策；再查队列 `tools/queue.py stats` 是否真有 pending。

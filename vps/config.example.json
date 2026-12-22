@@ -1,0 +1,49 @@
+{
+  "bus_cross_client": true,
+  "clients": [
+    {
+      "bots": [
+        {
+          "allowed_ids": [],
+          "bot_id": 123456789,
+          "bot_token": "REPLACE_WITH_BOT_TOKEN_FROM_BOTFATHER",
+          "instant_ack": true,
+          "owner_ids": [
+            111111111
+          ],
+          "partner_bot_ids": [],
+          "strict_commands": false,
+          "username": "example_bot_username_bot"
+        }
+      ],
+      "client_id": "king-main",
+      "token_sha256": "REPLACE_WITH_SHA256_HEX_OF_CLIENT_TOKEN"
+    },
+    {
+      "bots": [
+        {
+          "allowed_ids": [],
+          "bot_id": 987654321,
+          "bot_token": "REPLACE_WITH_SECOND_BOT_TOKEN",
+          "instant_ack": true,
+          "owner_ids": [
+            222222222
+          ],
+          "partner_bot_ids": [
+            123456789
+          ],
+          "strict_commands": false,
+          "username": "second_example_bot"
+        }
+      ],
+      "client_id": "second-muse",
+      "token_sha256": "REPLACE_WITH_SHA256_HEX_OF_SECOND_CLIENT_TOKEN"
+    }
+  ],
+  "db_path": "/var/lib/muse-telegram-gateway/gateway.db",
+  "listen": {
+    "host": "127.0.0.1",
+    "port": 8787
+  },
+  "verify_bots": true
+}

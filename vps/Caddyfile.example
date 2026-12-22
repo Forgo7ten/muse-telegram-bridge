@@ -1,0 +1,41 @@
+# Reverse proxy for the VPS gateway: TLS termination + 443.
+# The gateway itself binds 127.0.0.1:8787 and speaks plain HTTP;
+# Muse hooks/agents must reach it over a public HTTPS domain
+# (Muse VMs egress through a proxy, so bare IPs / custom ports
+# are unreliable). Caddy obtains and renews the certificate
+# automatically. Replace the domain, then: caddy reload / systemctl
+# reload caddy.
+bridge.example.com {
+	# Cap request bodies at the edge, matching the gateway's own
+	# 256 KiB limit (queue/bus payloads are small JSON; anything
+	# bigger is abuse or a bug). Oversized requests get HTTP 413.
+	request_body {
+		max_size 256KB
+	}
+
+	reverse_proxy 127.0.0.1:8787 {
+		# The gateway API is plain request/response (the Telegram
+		# long-poll is outbound from the gateway, never through
+		# this proxy), so timeouts can stay short: a hung gateway
+		# fails fast instead of piling up hook connections.
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 10s
+			read_timeout 30s
+			write_timeout 30s
+		}
+	}
+
+	# Optional: stock Caddy has no rate_limit directive (it needs
+	# the mholt/caddy-ratelimit plugin / a custom build). The
+	# gateway caps body size and times out slow requests itself;
+	# add rate limiting only if /peek scraping becomes a problem
+	# (each Muse polls 12/min and Muses may share an egress IP,
+	# so keep any budget generous).
+
+	# /peek is polled every 5 s per Muse; keep access logs off
+	# (or rotate aggressively) to avoid filling the disk.
+	log {
+		output discard
+	}
+}
