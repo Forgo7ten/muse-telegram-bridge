@@ -109,7 +109,8 @@ sudo systemctl enable --now muse-telegram-gateway
 curl https://bridge.example.com/health
 ```
 
-然后接每台 Muse：按 `tools/config.example.json` 写
+然后接每台 Muse（完整 Agent 接入指南见
+[docs/agent-setup.md](docs/agent-setup.md)）：按 `tools/config.example.json` 写
 `tools/config.json`（`gateway_base_url`、`client_id`、`bot_id`、
 `bot_username`、`owner_ids`），提供 client token
 （`TELEGRAM_BRIDGE_CLIENT_TOKEN` 或 `client_token_file`），把

@@ -121,7 +121,8 @@ sudo systemctl enable --now muse-telegram-gateway
 curl https://bridge.example.com/health
 ```
 
-Then connect each Muse: write `tools/config.json` from
+Then connect each Muse (step-by-step agent checklist:
+[docs/agent-setup.md](docs/agent-setup.md)): write `tools/config.json` from
 `tools/config.example.json` (`gateway_base_url`, `client_id`,
 `bot_id`, `bot_username`, `owner_ids`), provide the client token
 (`TELEGRAM_BRIDGE_CLIENT_TOKEN` or `client_token_file`), register
